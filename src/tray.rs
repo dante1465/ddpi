@@ -24,15 +24,11 @@ fn make_tray_icon() -> Option<Icon> {
     Icon::from_rgba(rgba, size, size).ok()
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn spawn_tray(state: Arc<ProxyState>, http_port: u16) {
-    #[cfg(not(target_os = "macos"))]
     std::thread::spawn(move || {
         run_tray_on_current_thread(state, http_port);
     });
-    #[cfg(target_os = "macos")]
-    {
-        let _ = (state, http_port);
-    }
 }
 
 pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
