@@ -8,6 +8,8 @@
 
 A minimal local HTTP CONNECT proxy written in Rust that lets the desktop Discord client connect on networks with SNI-based DPI filtering.
 
+**Direct Downloads (Latest):** [Windows x64 (.exe)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-windows-x64.exe) | [Linux x64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-linux-x64) | [macOS arm64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-macos-arm64) | [macOS x64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-macos-x64)
+
 ## What it is (and is not)
 
 - **Local proxy only:** Does not encrypt traffic, does not hide your IP, and is not a VPN.
@@ -42,8 +44,13 @@ Download the binary for your OS from [Releases](../../releases):
 ### CLI flags
 
 ```sh
-ddpi --no-launch          # Start the proxy without launching Discord
-ddpi --port 8888          # Listen on a custom local port (default: 8888)
+ddpi --auto               # Probe strategies on discord.com and cache the fastest one
+ddpi --mode sni-split     # Strategy: record-32 | record-16 | sni-split | tcp-frag-2 | combo
+ddpi --browser            # Launch Chrome/Edge/Brave in an isolated session via ddpi
+ddpi --no-launch          # Start HTTP (:8888) + SOCKS5/UDP (:1080) without launching Discord
+ddpi --no-tray            # Disable the system tray icon
+ddpi --port 8888          # Custom HTTP CONNECT port (default: 8888)
+ddpi --socks-port 1080    # Custom SOCKS5 + UDP Associate port (default: 1080)
 ddpi --chunk-size 32      # Set TLS record split size in bytes (8..256, default: 32)
 ddpi --status             # Print JSON health/cache metrics from the running instance
 ddpi --stop               # Gracefully stop the running instance

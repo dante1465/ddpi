@@ -1,4 +1,38 @@
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+
 pub const DEFAULT_TLS_CHUNK_SIZE: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitMode {
+    RecordSplit(usize),
+    SniSplit,
+    TcpFrag(usize),
+    Combo,
+}
+
+impl SplitMode {
+    pub fn from_str_name(s: &str, chunk_size: usize) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sni" | "sni-split" => Self::SniSplit,
+            "frag" | "tcp-frag" | "tcp-frag-2" => Self::TcpFrag(2),
+            "combo" => Self::Combo,
+            "record-16" => Self::RecordSplit(16),
+            "record-32" | "record" | "record-split" => Self::RecordSplit(chunk_size.clamp(8, 256)),
+            _ => Self::RecordSplit(chunk_size.clamp(8, 256)),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::RecordSplit(16) => "record-16",
+            Self::RecordSplit(_) => "record-32",
+            Self::SniSplit => "sni-split",
+            Self::TcpFrag(_) => "tcp-frag-2",
+            Self::Combo => "combo",
+        }
+    }
+}
 
 pub fn parse_connect_target(authority: &str) -> Option<(String, u16)> {
     if authority.is_empty() {
@@ -33,6 +67,45 @@ pub fn parse_connect_target(authority: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
+fn find_sni_midpoint(payload: &[u8]) -> Option<usize> {
+    if payload.len() < 43 || payload[0] != 0x01 {
+        return None;
+    }
+    let mut off = 4 + 2 + 32; // Handshake header + version + random
+    if off >= payload.len() {
+        return None;
+    }
+    let sid_len = payload[off] as usize;
+    off += 1 + sid_len;
+    if off + 2 > payload.len() {
+        return None;
+    }
+    let cs_len = u16::from_be_bytes([payload[off], payload[off + 1]]) as usize;
+    off += 2 + cs_len;
+    if off >= payload.len() {
+        return None;
+    }
+    let cm_len = payload[off] as usize;
+    off += 1 + cm_len;
+    if off + 2 > payload.len() {
+        return None;
+    }
+    let ext_len = u16::from_be_bytes([payload[off], payload[off + 1]]) as usize;
+    off += 2;
+    let end = (off + ext_len).min(payload.len());
+    while off + 4 <= end {
+        let ext_type = u16::from_be_bytes([payload[off], payload[off + 1]]);
+        let len = u16::from_be_bytes([payload[off + 2], payload[off + 3]]) as usize;
+        off += 4;
+        if ext_type == 0x0000 && off + 5 <= end {
+            let name_len = u16::from_be_bytes([payload[off + 3], payload[off + 4]]) as usize;
+            return Some(off + 5 + (name_len / 2));
+        }
+        off += len;
+    }
+    None
+}
+
 pub fn split_tls_records(buf: &[u8], chunk_size: usize) -> Vec<u8> {
     let chunk_size = chunk_size.clamp(8, 256);
     if buf.len() <= 10 || buf[0] != 0x16 || buf[1] != 0x03 {
@@ -62,6 +135,65 @@ pub fn split_tls_records(buf: &[u8], chunk_size: usize) -> Vec<u8> {
     }
     out.extend_from_slice(trailing);
     out
+}
+
+pub fn split_tls_sni(buf: &[u8]) -> Vec<u8> {
+    if buf.len() <= 10 || buf[0] != 0x16 || buf[1] != 0x03 {
+        return buf.to_vec();
+    }
+    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if record_len <= 20 || buf.len() < 5 + record_len {
+        return buf.to_vec();
+    }
+    let payload = &buf[5..5 + record_len];
+    let split_at = find_sni_midpoint(payload).unwrap_or(record_len / 2);
+    if split_at == 0 || split_at >= record_len {
+        return buf.to_vec();
+    }
+
+    let ver_major = buf[1];
+    let ver_minor = buf[2];
+    let trailing = &buf[5 + record_len..];
+    let p1 = &payload[..split_at];
+    let p2 = &payload[split_at..];
+    let l1 = (p1.len() as u16).to_be_bytes();
+    let l2 = (p2.len() as u16).to_be_bytes();
+
+    let mut out = Vec::with_capacity(buf.len() + 5);
+    out.extend_from_slice(&[0x16, ver_major, ver_minor, l1[0], l1[1]]);
+    out.extend_from_slice(p1);
+    out.extend_from_slice(&[0x16, ver_major, ver_minor, l2[0], l2[1]]);
+    out.extend_from_slice(p2);
+    out.extend_from_slice(trailing);
+    out
+}
+
+pub async fn send_with_mode(stream: &mut TcpStream, buf: &[u8], mode: SplitMode) -> std::io::Result<()> {
+    match mode {
+        SplitMode::RecordSplit(chunk) => {
+            let out = split_tls_records(buf, chunk);
+            stream.write_all(&out).await
+        }
+        SplitMode::SniSplit => {
+            let out = split_tls_sni(buf);
+            stream.write_all(&out).await
+        }
+        SplitMode::TcpFrag(first_bytes) => {
+            let split_at = first_bytes.min(buf.len());
+            if split_at > 0 && split_at < buf.len() {
+                stream.write_all(&buf[..split_at]).await?;
+                stream.flush().await?;
+                stream.write_all(&buf[split_at..]).await
+            } else {
+                stream.write_all(buf).await
+            }
+        }
+        SplitMode::Combo => {
+            let sni_out = split_tls_sni(buf);
+            let rec_out = split_tls_records(&sni_out, 16);
+            stream.write_all(&rec_out).await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -110,6 +242,16 @@ mod tests {
         }
         assert_eq!(reassembled, payload);
         assert_eq!(&out[pos..], trailing);
+    }
+
+    #[test]
+    fn sni_split_preserves_payload() {
+        let payload: Vec<u8> = (0..100u8).collect();
+        let len_bytes = (payload.len() as u16).to_be_bytes();
+        let mut input = vec![0x16, 0x03, 0x01, len_bytes[0], len_bytes[1]];
+        input.extend_from_slice(&payload);
+        let out = split_tls_sni(&input);
+        assert_eq!(out.len(), input.len() + 5);
     }
 
     #[test]

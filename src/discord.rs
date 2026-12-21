@@ -204,6 +204,46 @@ pub fn launch_discord_clean(kill_existing: bool, port: u16) {
         .spawn();
 }
 
+pub fn launch_browser_isolated(port: u16) {
+    let profile_dir = std::env::temp_dir().join("ddpi-browser-profile");
+    let _ = fs::create_dir_all(&profile_dir);
+
+    #[cfg(target_os = "windows")]
+    let candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+    ];
+    #[cfg(target_os = "macos")]
+    let candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    ];
+    #[cfg(target_os = "linux")]
+    let candidates = [
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/brave-browser",
+        "/usr/bin/microsoft-edge",
+    ];
+
+    for bin in candidates {
+        if PathBuf::from(bin).is_file() {
+            let _ = Command::new(bin)
+                .arg(format!("--proxy-server=http://127.0.0.1:{port}"))
+                .arg("--disable-quic")
+                .arg(format!("--user-data-dir={}", profile_dir.to_string_lossy()))
+                .arg("https://discord.com/app")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            return;
+        }
+    }
+}
+
 pub fn ensure_desktop_shortcut() {
     #[cfg(target_os = "windows")]
     {

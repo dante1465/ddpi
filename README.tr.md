@@ -8,6 +8,8 @@
 
 SNI tabanlı DPI filtrelemesi uygulayan ağlarda masaüstü Discord istemcisinin bağlanmasını sağlayan, Rust ile yazılmış hafif yerel HTTP CONNECT proxy'si.
 
+**Doğrudan İndir (Son Sürüm):** [Windows x64 (.exe)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-windows-x64.exe) | [Linux x64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-linux-x64) | [macOS arm64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-macos-arm64) | [macOS x64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-macos-x64)
+
 ## Nedir, ne değildir?
 
 - **Yalnızca yerel proxy'dir:** Trafiği şifrelemez, IP adresinizi gizlemez ve bir VPN değildir.
@@ -42,8 +44,13 @@ SNI tabanlı DPI filtrelemesi uygulayan ağlarda masaüstü Discord istemcisinin
 ### Komut satırı (CLI) seçenekleri
 
 ```sh
-ddpi --no-launch          # Discord'u başlatmadan sadece proxy'yi çalıştırır
-ddpi --port 8888          # Özel yerel port belirler (varsayılan: 8888)
+ddpi --auto               # Stratejileri discord.com üzerinde test edip en hızlısını önbelleğe alır
+ddpi --mode sni-split     # Strateji: record-32 | record-16 | sni-split | tcp-frag-2 | combo
+ddpi --browser            # Chrome/Edge/Brave'i izole bir oturumda ddpi üzerinden başlatır
+ddpi --no-launch          # Discord'u başlatmadan HTTP (:8888) + SOCKS5/UDP (:1080) çalıştırır
+ddpi --no-tray            # Sistem tepsisi ikonunu devre dışı bırakır
+ddpi --port 8888          # Özel HTTP CONNECT portu (varsayılan: 8888)
+ddpi --socks-port 1080    # Özel SOCKS5 + UDP Associate portu (varsayılan: 1080)
 ddpi --chunk-size 32      # TLS kayıt bölme boyutunu bayt olarak ayarlar (8..256, varsayılan: 32)
 ddpi --status             # Çalışan örneğin sağlık ve önbellek metriklerini JSON olarak basar
 ddpi --stop               # Çalışan örneği temiz bir şekilde kapatır

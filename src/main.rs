@@ -1,8 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod auto;
 mod discord;
 mod doh;
+mod socks5;
 mod tls_split;
+mod tray;
 mod updater;
 
 use std::net::{IpAddr, SocketAddr};
@@ -17,9 +20,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
 use crate::doh::DohResolver;
-use crate::tls_split::{parse_connect_target, split_tls_records, DEFAULT_TLS_CHUNK_SIZE};
+use crate::tls_split::{parse_connect_target, send_with_mode, SplitMode, DEFAULT_TLS_CHUNK_SIZE};
 
-const VERSION: &str = "1.1";
+const VERSION: &str = "1.2";
+const DEFAULT_SOCKS_PORT: u16 = 1080;
 
 const LISTEN_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8888;
@@ -34,22 +38,22 @@ const PREWARM_HOSTS: &[&str] = &[
     "media.discordapp.net",
 ];
 
-struct ProxyState {
-    resolver: DohResolver,
-    chunk_size: usize,
+pub struct ProxyState {
+    pub resolver: DohResolver,
+    pub mode: SplitMode,
     active_sockets: AtomicUsize,
     total_connections: AtomicU64,
     started_at: Instant,
     shutting_down: AtomicBool,
-    shutdown_notify: Notify,
+    pub shutdown_notify: Notify,
     activity_notify: Notify,
 }
 
 impl ProxyState {
-    fn new(chunk_size: usize) -> Arc<Self> {
+    fn new(mode: SplitMode) -> Arc<Self> {
         Arc::new(Self {
             resolver: DohResolver::new(512),
-            chunk_size,
+            mode,
             active_sockets: AtomicUsize::new(0),
             total_connections: AtomicU64::new(0),
             started_at: Instant::now(),
@@ -93,14 +97,14 @@ fn tune_socket(stream: &TcpStream) {
     let _ = sock_ref.set_send_buffer_size(64 * 1024);
 }
 
-async fn connect_with_failover(ips: &[IpAddr], port: u16) -> Result<(TcpStream, IpAddr), ()> {
+pub async fn connect_with_failover(ips: &[IpAddr], port: u16) -> Option<(TcpStream, IpAddr)> {
     let mut backoff_ms = 20u64;
     for attempt in 0..2 {
         for &ip in ips {
             let addr = SocketAddr::new(ip, port);
             if let Ok(Ok(stream)) = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
                 tune_socket(&stream);
-                return Ok((stream, ip));
+                return Some((stream, ip));
             }
         }
         if attempt == 0 {
@@ -113,7 +117,7 @@ async fn connect_with_failover(ips: &[IpAddr], port: u16) -> Result<(TcpStream, 
             backoff_ms *= 2;
         }
     }
-    Err(())
+    None
 }
 
 async fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
@@ -209,7 +213,7 @@ async fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
         return;
     };
 
-    let Ok((mut remote, good_ip)) = connect_with_failover(&ips, port).await else {
+    let Some((mut remote, good_ip)) = connect_with_failover(&ips, port).await else {
         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
         return;
     };
@@ -240,8 +244,7 @@ async fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
                 break;
             }
             if hello_buf.len() >= 5 + record_len {
-                let split = split_tls_records(&hello_buf, state.chunk_size);
-                if remote.write_all(&split).await.is_err() {
+                if send_with_mode(&mut remote, &hello_buf, state.mode).await.is_err() {
                     return;
                 }
                 break;
@@ -306,7 +309,9 @@ async fn main() {
     }
 
     let mut port = DEFAULT_PORT;
+    let mut socks_port = DEFAULT_SOCKS_PORT;
     let mut chunk_size = DEFAULT_TLS_CHUNK_SIZE;
+    let mut mode_arg: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--port" && i + 1 < args.len() {
@@ -318,10 +323,24 @@ async fn main() {
             i += 2;
             continue;
         }
+        if args[i] == "--socks-port" && i + 1 < args.len() {
+            if let Ok(p) = args[i + 1].parse::<u16>() {
+                if p > 0 {
+                    socks_port = p;
+                }
+            }
+            i += 2;
+            continue;
+        }
         if args[i] == "--chunk-size" && i + 1 < args.len() {
             if let Ok(c) = args[i + 1].parse::<usize>() {
                 chunk_size = c.clamp(8, 256);
             }
+            i += 2;
+            continue;
+        }
+        if args[i] == "--mode" && i + 1 < args.len() {
+            mode_arg = Some(args[i + 1].clone());
             i += 2;
             continue;
         }
@@ -348,6 +367,9 @@ async fn main() {
     }
 
     let no_launch = args.iter().any(|a| a == "--no-launch");
+    let browser_mode = args.iter().any(|a| a == "--browser");
+    let auto_mode = args.iter().any(|a| a == "--auto");
+    let no_tray = args.iter().any(|a| a == "--no-tray");
     discord::ensure_discord_fail_open();
     if !no_launch {
         discord::ensure_desktop_shortcut();
@@ -358,7 +380,9 @@ async fn main() {
         Err(_) => {
             if let Some(body) = send_control(port, "GET /__health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await {
                 if body.contains(r#""status":"ok""#) {
-                    if !no_launch {
+                    if browser_mode {
+                        discord::launch_browser_isolated(port);
+                    } else if !no_launch {
                         discord::launch_discord_clean(false, port);
                     }
                     return;
@@ -372,7 +396,27 @@ async fn main() {
     };
 
     let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-    let state = ProxyState::new(chunk_size);
+    let temp_resolver = DohResolver::new(32);
+    let chosen_mode = if let Some(ref m) = mode_arg {
+        SplitMode::from_str_name(m, chunk_size)
+    } else if auto_mode {
+        auto::discover_best_mode(&temp_resolver).await
+    } else {
+        auto::load_cached_mode().unwrap_or(SplitMode::RecordSplit(chunk_size))
+    };
+
+    let state = ProxyState::new(chosen_mode);
+
+    if let Ok(socks_listener) = TcpListener::bind(format!("{LISTEN_HOST}:{socks_port}")).await {
+        let s = state.clone();
+        tokio::spawn(async move {
+            socks5::run_socks5_server(socks_listener, s).await;
+        });
+    }
+
+    if !no_tray && !no_launch {
+        tray::spawn_tray(state.clone(), bound_port);
+    }
 
     for &host in PREWARM_HOSTS {
         let s = state.clone();
@@ -381,7 +425,9 @@ async fn main() {
         });
     }
 
-    if !no_launch {
+    if browser_mode {
+        discord::launch_browser_isolated(bound_port);
+    } else if !no_launch {
         discord::launch_discord_clean(true, bound_port);
         let s = state.clone();
         tokio::spawn(async move {
@@ -429,7 +475,7 @@ mod tests {
     async fn health_and_bad_connect_integration() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let state = ProxyState::new(DEFAULT_TLS_CHUNK_SIZE);
+        let state = ProxyState::new(SplitMode::RecordSplit(DEFAULT_TLS_CHUNK_SIZE));
         let srv_state = state.clone();
         tokio::spawn(async move {
             loop {

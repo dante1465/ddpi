@@ -1,6 +1,6 @@
 [package]
 name = "ddpi"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Lightweight local DoH + TLS record-splitting proxy for Discord on DPI-restricted networks"
 license = "MIT"
@@ -13,6 +13,8 @@ webpki-roots = "0.26"
 serde_json = "1"
 socket2 = "0.5"
 bytes = "1"
+tray-icon = "0.19"
+muda = "0.15"
 
 [profile.release]
 opt-level = 3
