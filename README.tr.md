@@ -3,7 +3,7 @@
 [English](README.md) | [Türkçe](README.tr.md)
 
 [![Release](https://img.shields.io/github/v/release/dante1465/ddpi?style=flat-square)](../../releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square)](#kullanım)
 
 SNI tabanlı DPI filtrelemesi uygulayan ağlarda masaüstü Discord istemcisinin bağlanmasını sağlayan, Rust ile yazılmış hafif yerel HTTP CONNECT proxy'si.
@@ -84,4 +84,4 @@ Derlenen ikili dosya `target/release/ddpi` (Windows'ta `.exe`) konumuna yazılı
 
 ## Lisans
 
-[MIT](LICENSE)
+[GPL-3.0](LICENSE)

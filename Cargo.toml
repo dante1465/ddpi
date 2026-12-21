@@ -3,7 +3,7 @@ name = "ddpi"
 version = "1.4.0"
 edition = "2021"
 description = "Lightweight local DoH + TLS record-splitting proxy for Discord on DPI-restricted networks"
-license = "MIT"
+license = "GPL-3.0-only"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "signal", "process", "sync"] }
