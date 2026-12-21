@@ -2,8 +2,6 @@ name: Release
 
 on:
   push:
-    branches:
-      - "v*"
     tags:
       - "v*"
 
@@ -56,6 +54,15 @@ jobs:
           done
           test "$OK" = "1"
           "$BIN" --stop
+      - name: Verify Windows PE GUI subsystem
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $b = [System.IO.File]::ReadAllBytes("target/${{ matrix.target }}/release/${{ matrix.bin }}")
+          $pe = [BitConverter]::ToInt32($b, 0x3C)
+          $subsys = [BitConverter]::ToUInt16($b, $pe + 24 + 68)
+          if ($subsys -ne 2) { throw "Expected PE subsystem 2 (WINDOWS_GUI), got $subsys" }
+          Write-Host "Verified PE subsystem: $subsys (IMAGE_SUBSYSTEM_WINDOWS_GUI)"
       - name: Prepare release asset
         shell: bash
         run: cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${{ matrix.asset }}"

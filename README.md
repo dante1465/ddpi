@@ -82,7 +82,7 @@ ddpi --version            # Print version
 
 ## Building from source
 
-Requires Rust 1.75+:
+Requires Rust 1.82+:
 
 ```sh
 cargo test

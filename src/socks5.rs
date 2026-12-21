@@ -126,8 +126,17 @@ async fn handle_socks5_client(mut client: TcpStream, state: Arc<ProxyState>) {
         let Ok(local_addr) = udp.local_addr() else {
             return;
         };
-        let p_bytes = local_addr.port().to_be_bytes();
-        let reply = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, p_bytes[0], p_bytes[1]];
+        let ctrl_ip = client
+            .local_addr()
+            .map(|a| a.ip())
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let Some(advertised_ip) = resolve_relay_ip(ctrl_ip, peer_ip) else {
+            let _ = client
+                .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            return;
+        };
+        let reply = encode_socks5_reply(0x00, SocketAddr::new(advertised_ip, local_addr.port()));
         if client.write_all(&reply).await.is_err() {
             return;
         }
@@ -178,11 +187,11 @@ async fn handle_socks5_client(mut client: TcpStream, state: Arc<ProxyState>) {
     };
     state.resolver.promote_ip(&host, good_ip).await;
 
-    if client
-        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
-        .await
-        .is_err()
-    {
+    let bound_addr = remote
+        .local_addr()
+        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
+    let connect_reply = encode_socks5_reply(0x00, bound_addr);
+    if client.write_all(&connect_reply).await.is_err() {
         return;
     }
 
@@ -234,7 +243,63 @@ pub async fn parse_socks5_udp_header(
     }
 }
 
-pub fn build_socks5_udp_reply(src: SocketAddr, payload: &[u8]) -> Vec<u8> {
+pub fn is_ipv6_link_local(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80)
+}
+
+fn resolve_relay_ip(ctrl_ip: IpAddr, peer_ip: IpAddr) -> Option<IpAddr> {
+    if !ctrl_ip.is_unspecified() {
+        if !peer_ip.is_loopback() && (ctrl_ip.is_loopback() || is_ipv6_link_local(ctrl_ip)) {
+            return None;
+        }
+        return Some(ctrl_ip);
+    }
+    if peer_ip.is_loopback() {
+        return Some(peer_ip);
+    }
+    let bind_addr = match peer_ip {
+        IpAddr::V4(_) => "0.0.0.0:0",
+        IpAddr::V6(_) => "[::]:0",
+    };
+    let sock = std::net::UdpSocket::bind(bind_addr).ok()?;
+    sock.connect(SocketAddr::new(peer_ip, 9)).ok()?;
+    let local_ip = sock.local_addr().ok()?.ip();
+    if local_ip.is_unspecified() || local_ip.is_loopback() || is_ipv6_link_local(local_ip) {
+        None
+    } else {
+        Some(local_ip)
+    }
+}
+
+fn encode_socks5_reply(rep: u8, addr: SocketAddr) -> Vec<u8> {
+    let mut reply = Vec::with_capacity(22);
+    reply.extend_from_slice(&[0x05, rep, 0x00]);
+    match addr {
+        SocketAddr::V4(v4) => {
+            let ip = if v4.ip().is_unspecified() {
+                std::net::Ipv4Addr::LOCALHOST
+            } else {
+                *v4.ip()
+            };
+            reply.push(0x01);
+            reply.extend_from_slice(&ip.octets());
+            reply.extend_from_slice(&v4.port().to_be_bytes());
+        }
+        SocketAddr::V6(v6) => {
+            let ip = if v6.ip().is_unspecified() {
+                std::net::Ipv6Addr::LOCALHOST
+            } else {
+                *v6.ip()
+            };
+            reply.push(0x04);
+            reply.extend_from_slice(&ip.octets());
+            reply.extend_from_slice(&v6.port().to_be_bytes());
+        }
+    }
+    reply
+}
+
+fn build_socks5_udp_reply(src: SocketAddr, payload: &[u8]) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(22 + payload.len());
     pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
     match src {

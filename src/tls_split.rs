@@ -127,7 +127,10 @@ pub fn parse_client_hello(payload: &[u8]) -> Option<ParsedClientHello> {
     let ext_lo = *body.get(off + 1)? as usize;
     let ext_len = (ext_hi << 8) | ext_lo;
     off = off.checked_add(2)?;
-    let ext_end = off.checked_add(ext_len)?.min(body.len());
+    let ext_end = off.checked_add(ext_len)?;
+    if ext_end > body.len() {
+        return None;
+    }
 
     let mut sni_range = None;
     let mut has_ech = false;

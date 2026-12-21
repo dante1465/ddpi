@@ -82,7 +82,7 @@ ddpi --version            # Sürümü yazdırır
 
 ## Kaynak koddan derleme
 
-Gereksinim: Rust 1.75+
+Gereksinim: Rust 1.82+
 
 ```sh
 cargo test

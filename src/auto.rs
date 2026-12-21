@@ -487,7 +487,7 @@ pub async fn discover_best_mode(resolver: &DohResolver) -> SplitMode {
     }
 
     let mut best: Option<(SplitMode, usize, Duration)> = None;
-    let _ = tokio::time::timeout(SCAN_TIMEOUT, async {
+    let scan_res = tokio::time::timeout(SCAN_TIMEOUT, async {
         while let Some(res) = set.join_next().await {
             if let Ok((mode, mut latencies)) = res {
                 if latencies.is_empty() {
@@ -509,7 +509,14 @@ pub async fn discover_best_mode(resolver: &DohResolver) -> SplitMode {
         }
     })
     .await;
-    set.abort_all();
+    if scan_res.is_err() {
+        set.shutdown().await;
+        logger::log_error(
+            "auto",
+            "Auto scan timed out (INCONCLUSIVE); all probe tasks shut down",
+        );
+        return load_cached_mode().unwrap_or(SplitMode::RecordSplit(32));
+    }
 
     match best {
         Some((chosen, _, _)) => {
@@ -557,6 +564,40 @@ mod tests {
         let map = load_domain_profiles_for_key(&tmp, "net_000000000000");
         assert_eq!(map.get("discord.com"), Some(&SplitMode::RecordSplit(16)));
         assert_eq!(load_cached_mode_for_key(&tmp, "net_111111111111"), None);
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn domain_profiles_and_network_isolation() {
+        let tmp = std::env::temp_dir().join("ddpi-test-domain-iso.json");
+        let _ = fs::remove_file(&tmp);
+        save_profile_to_path(
+            &tmp,
+            "net_aaaa",
+            "discord.com",
+            SplitMode::SniSplit,
+            1.0,
+            50,
+        );
+        save_profile_to_path(
+            &tmp,
+            "net_aaaa",
+            "gateway.discord.gg",
+            SplitMode::RecordSplit(32),
+            1.0,
+            60,
+        );
+        let map_a = load_domain_profiles_for_key(&tmp, "net_aaaa");
+        assert_eq!(map_a.get("discord.com"), Some(&SplitMode::SniSplit));
+        assert_eq!(
+            map_a.get("gateway.discord.gg"),
+            Some(&SplitMode::RecordSplit(32))
+        );
+        assert!(load_domain_profiles_for_key(&tmp, "net_bbbb").is_empty());
+
+        fs::write(&tmp, "{corrupt json").unwrap();
+        assert_eq!(load_cached_mode_for_key(&tmp, "net_aaaa"), None);
+        assert!(load_domain_profiles_for_key(&tmp, "net_aaaa").is_empty());
         let _ = fs::remove_file(&tmp);
     }
 }

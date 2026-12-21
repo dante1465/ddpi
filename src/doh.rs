@@ -105,6 +105,9 @@ impl DohResolver {
     }
 
     pub async fn cache_set(&self, host: &str, ips: Vec<IpAddr>, ttl_secs: u64) {
+        if ttl_secs == 0 {
+            return;
+        }
         let now = Instant::now();
         let mut guard = self.cache.lock().await;
         let (map, order) = &mut *guard;
@@ -345,7 +348,7 @@ pub fn parse_doh_http_response(raw: &[u8]) -> Result<(Vec<IpAddr>, u64), String>
     if ips.is_empty() {
         return Err("No A/AAAA records".into());
     }
-    Ok((ips, min_ttl.clamp(60, 3600)))
+    Ok((ips, min_ttl.min(3600)))
 }
 
 fn decode_chunked_body(body: &str) -> Result<String, String> {
