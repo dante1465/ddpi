@@ -684,34 +684,6 @@ async fn main() {
         discord::launch_discord_clean(true, bound_port);
         let s = state.clone();
         tokio::spawn(async move {
-            #[cfg(target_os = "macos")]
-            if !no_tray && !no_launch {
-                let srv_state = state.clone();
-                std::thread::spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .expect("tokio rt");
-                    rt.block_on(async move {
-                        loop {
-                            tokio::select! {
-                                _ = srv_state.shutdown_notify.notified() => break,
-                                res = listener.accept() => {
-                                    if let Ok((stream, _)) = res {
-                                        let s = srv_state.clone();
-                                        tokio::spawn(async move {
-                                            handle_client(stream, s).await;
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    });
-                });
-                tray::run_tray_on_current_thread(state, bound_port);
-                return;
-            }
-
             loop {
                 tokio::select! {
                     _ = s.shutdown_notify.notified() => break,

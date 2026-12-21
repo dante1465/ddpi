@@ -357,6 +357,7 @@ pub async fn discover_best_mode(resolver: &DohResolver) -> SplitMode {
         SplitMode::SniSmallChunks,
         SplitMode::RandomSplit,
         SplitMode::TlsAndTcpCombo,
+        SplitMode::TcpFrag(1),
         SplitMode::TcpFrag(2),
     ];
 
