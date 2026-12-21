@@ -246,36 +246,6 @@ pub async fn read_and_forward_hello(
     mut hello_buf: BytesMut,
     mode: SplitMode,
 ) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        if !no_tray && !no_launch {
-            let srv_state = state.clone();
-            std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("tokio rt");
-                rt.block_on(async move {
-                    loop {
-                        tokio::select! {
-                            _ = srv_state.shutdown_notify.notified() => break,
-                            res = listener.accept() => {
-                                if let Ok((stream, _)) = res {
-                                    let s = srv_state.clone();
-                                    tokio::spawn(async move {
-                                        handle_client(stream, s).await;
-                                    });
-                                }
-                            }
-                        }
-                    }
-                });
-            });
-            tray::run_tray_on_current_thread(state, bound_port);
-            return;
-        }
-    }
-
     loop {
         if hello_buf.len() >= 5 {
             if hello_buf[0] != 0x16 || hello_buf[1] != 0x03 {
