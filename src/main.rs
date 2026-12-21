@@ -9,6 +9,7 @@ mod tls_split;
 mod tray;
 mod updater;
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -103,6 +104,7 @@ const PREWARM_HOSTS: &[&str] = &[
 pub struct ProxyState {
     pub resolver: DohResolver,
     mode: RwLock<SplitMode>,
+    domain_modes: RwLock<HashMap<String, SplitMode>>,
     pub auth: Option<ProxyAuth>,
     active_sockets: AtomicUsize,
     total_connections: AtomicU64,
@@ -119,6 +121,7 @@ impl ProxyState {
         Arc::new(Self {
             resolver: DohResolver::new(512),
             mode: RwLock::new(mode),
+            domain_modes: RwLock::new(HashMap::new()),
             auth,
             active_sockets: AtomicUsize::new(0),
             total_connections: AtomicU64::new(0),
@@ -129,6 +132,21 @@ impl ProxyState {
             shutdown_notify: Notify::new(),
             activity_notify: Notify::new(),
         })
+    }
+
+    pub fn mode_for_host(&self, host: &str) -> SplitMode {
+        if let Ok(g) = self.domain_modes.read() {
+            if let Some(&m) = g.get(host) {
+                return m;
+            }
+        }
+        self.current_mode()
+    }
+
+    pub fn set_mode_for_host(&self, host: &str, mode: SplitMode) {
+        if let Ok(mut g) = self.domain_modes.write() {
+            g.insert(host.to_string(), mode);
+        }
     }
 
     pub fn current_mode(&self) -> SplitMode {
@@ -229,31 +247,33 @@ pub async fn read_and_forward_hello(
     mode: SplitMode,
 ) -> bool {
     #[cfg(target_os = "macos")]
-    if !no_tray && !no_launch {
-        let srv_state = state.clone();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio rt");
-            rt.block_on(async move {
-                loop {
-                    tokio::select! {
-                        _ = srv_state.shutdown_notify.notified() => break,
-                        res = listener.accept() => {
-                            if let Ok((stream, _)) = res {
-                                let s = srv_state.clone();
-                                tokio::spawn(async move {
-                                    handle_client(stream, s).await;
-                                });
+    {
+        if !no_tray && !no_launch {
+            let srv_state = state.clone();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio rt");
+                rt.block_on(async move {
+                    loop {
+                        tokio::select! {
+                            _ = srv_state.shutdown_notify.notified() => break,
+                            res = listener.accept() => {
+                                if let Ok((stream, _)) = res {
+                                    let s = srv_state.clone();
+                                    tokio::spawn(async move {
+                                        handle_client(stream, s).await;
+                                    });
+                                }
                             }
                         }
                     }
-                }
+                });
             });
-        });
-        tray::run_tray_on_current_thread(state, bound_port);
-        return;
+            tray::run_tray_on_current_thread(state, bound_port);
+            return;
+        }
     }
 
     loop {
@@ -410,7 +430,8 @@ async fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
         return;
     }
 
-    if !read_and_forward_hello(&mut client, &mut remote, req_buf, state.current_mode()).await {
+    let host_mode = state.mode_for_host(&host);
+    if !read_and_forward_hello(&mut client, &mut remote, req_buf, host_mode).await {
         return;
     }
 
@@ -713,31 +734,33 @@ async fn main() {
     });
 
     #[cfg(target_os = "macos")]
-    if !no_tray && !no_launch {
-        let srv_state = state.clone();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio rt");
-            rt.block_on(async move {
-                loop {
-                    tokio::select! {
-                        _ = srv_state.shutdown_notify.notified() => break,
-                        res = listener.accept() => {
-                            if let Ok((stream, _)) = res {
-                                let s = srv_state.clone();
-                                tokio::spawn(async move {
-                                    handle_client(stream, s).await;
-                                });
+    {
+        if !no_tray && !no_launch {
+            let srv_state = state.clone();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio rt");
+                rt.block_on(async move {
+                    loop {
+                        tokio::select! {
+                            _ = srv_state.shutdown_notify.notified() => break,
+                            res = listener.accept() => {
+                                if let Ok((stream, _)) = res {
+                                    let s = srv_state.clone();
+                                    tokio::spawn(async move {
+                                        handle_client(stream, s).await;
+                                    });
+                                }
                             }
                         }
                     }
-                }
+                });
             });
-        });
-        tray::run_tray_on_current_thread(state, bound_port);
-        return;
+            tray::run_tray_on_current_thread(state, bound_port);
+            return;
+        }
     }
 
     loop {
