@@ -54,8 +54,15 @@ jobs:
           else
             "$BIN" --no-launch &
           fi
-          sleep 2
-          curl -fsS http://127.0.0.1:8888/__health
+          OK=0
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:8888/__health; then
+              OK=1
+              break
+            fi
+            sleep 1
+          done
+          test "$OK" = "1"
           "$BIN" --stop
       - name: Prepare release asset
         shell: bash

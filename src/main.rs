@@ -603,6 +603,9 @@ async fn main() {
                     return;
                 }
             }
+            if port == DEFAULT_PORT {
+                return;
+            }
             match TcpListener::bind(format!("{host}:0")).await {
                 Ok(l) => l,
                 Err(e) => {
@@ -614,22 +617,30 @@ async fn main() {
     };
 
     let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-    let temp_resolver = DohResolver::new(32);
-    let chosen_mode = if let Some(ref m) = mode_arg {
+    let cached_mode = auto::load_cached_mode();
+    let initial_mode = if let Some(ref m) = mode_arg {
         SplitMode::from_str_name(m, chunk_size)
-    } else if auto_mode {
-        auto::discover_best_mode(&temp_resolver).await
-    } else if let Some(cached) = auto::load_cached_mode() {
-        if cached == SplitMode::None && !auto::verify_direct_tls(&temp_resolver).await {
-            auto::discover_best_mode(&temp_resolver).await
-        } else {
-            cached
-        }
     } else {
-        auto::discover_best_mode(&temp_resolver).await
+        cached_mode.unwrap_or(SplitMode::RecordSplit(chunk_size))
     };
 
-    let state = ProxyState::new(chosen_mode, auth.clone());
+    let state = ProxyState::new(initial_mode, auth.clone());
+
+    if mode_arg.is_none()
+        && (auto_mode || cached_mode.is_none() || cached_mode == Some(SplitMode::None))
+    {
+        let s = state.clone();
+        tokio::spawn(async move {
+            if !auto_mode
+                && cached_mode == Some(SplitMode::None)
+                && auto::verify_direct_tls(&s.resolver).await
+            {
+                return;
+            }
+            let best = auto::discover_best_mode(&s.resolver).await;
+            s.set_mode(best);
+        });
+    }
 
     if is_loopback_bind || auth.is_some() {
         if let Ok(socks_listener) = TcpListener::bind(format!("{host}:{socks_port}")).await {
