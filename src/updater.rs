@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "macos", allow(dead_code))]
+
 use std::fs;
 use std::process::Command;
 
@@ -131,7 +133,7 @@ pub fn run_self_update(current_version: &str) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
         let _ = current_version;
-        return Err("Automatic self-update is disabled on macOS. Download the latest release from: https://github.com/dante1465/ddpi/releases/latest".into());
+        Err("Automatic self-update is disabled on macOS. Download the latest release from: https://github.com/dante1465/ddpi/releases/latest".into())
     }
     #[cfg(not(target_os = "macos"))]
     {

@@ -20,7 +20,15 @@ pub fn log_path() -> Option<PathBuf> {
     });
 }
 
+pub fn log_info(context: &str, msg: &str) {
+    write_log_line("INFO", context, msg);
+}
+
 pub fn log_error(context: &str, msg: &str) {
+    write_log_line("ERROR", context, msg);
+}
+
+fn write_log_line(level: &str, context: &str, msg: &str) {
     let Some(path) = log_path() else { return };
     let Ok(_guard) = LOG_LOCK.lock() else { return };
     if let Some(parent) = path.parent() {
@@ -36,10 +44,10 @@ pub fn log_error(context: &str, msg: &str) {
         }
     }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        let ts = std::time::SystemTime::now()
+        let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_millis())
             .unwrap_or(0);
-        let _ = writeln!(file, "[{ts}] [{context}] {msg}");
+        let _ = writeln!(file, "[{ts_ms}] [{level}] [{context}] {msg}");
     }
 }
