@@ -1,10 +1,12 @@
+use std::collections::HashMap;
 use std::fs;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::BytesMut;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,6 +21,15 @@ use crate::updater::sha256_hex;
 
 const PROBE_HOSTS: &[&str] = &["discord.com", "gateway.discord.gg", "cdn.discordapp.com"];
 const SCAN_TIMEOUT: Duration = Duration::from_secs(15);
+const PROFILE_TTL_SECS: u64 = 7 * 24 * 3600;
+const MAX_DOMAINS_PER_NET: usize = 64;
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 fn config_path() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
@@ -34,9 +45,6 @@ fn config_path() -> Option<PathBuf> {
     });
 }
 
-/// Computes a privacy-preserving 12-char hex network key from:
-/// local default gateway IP + gateway MAC (if available) + local interface IP.
-/// Never contacts any external service and never stores raw IPs or MACs on disk.
 pub fn local_network_key() -> String {
     let gw = detect_local_gateway().unwrap_or_else(|| "no-gw".to_string());
     let local_ip = detect_local_ip().unwrap_or_else(|| "no-ip".to_string());
@@ -141,11 +149,56 @@ fn detect_local_gateway() -> Option<String> {
 pub fn load_cached_mode_for_key(path: &std::path::Path, net_key: &str) -> Option<SplitMode> {
     let raw = fs::read_to_string(path).ok()?;
     let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let mode_str = json
+    let net_entry = json.get("networks").and_then(|n| n.get(net_key))?;
+    // Schema v1 compatibility: string directly under networks[net_key]
+    if let Some(mode_str) = net_entry.as_str() {
+        return Some(SplitMode::from_str_name(mode_str, 32));
+    }
+    // Schema v2: networks[net_key]["_default"]["mode"]
+    let def = net_entry.get("_default")?;
+    let updated = def.get("updated_at").and_then(|v| v.as_u64()).unwrap_or(0);
+    if updated > 0 && now_unix_secs().saturating_sub(updated) > PROFILE_TTL_SECS {
+        return None;
+    }
+    let mode_str = def.get("mode")?.as_str()?;
+    Some(SplitMode::from_str_name(mode_str, 32))
+}
+
+pub fn load_domain_profiles_for_key(
+    path: &std::path::Path,
+    net_key: &str,
+) -> HashMap<String, SplitMode> {
+    let mut out = HashMap::new();
+    let Ok(raw) = fs::read_to_string(path) else {
+        return out;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return out;
+    };
+    let Some(net_obj) = json
         .get("networks")
         .and_then(|n| n.get(net_key))
-        .and_then(|v| v.as_str())?;
-    Some(SplitMode::from_str_name(mode_str, 32))
+        .and_then(|v| v.as_object())
+    else {
+        return out;
+    };
+    let now = now_unix_secs();
+    for (host, val) in net_obj {
+        if host == "_default" {
+            continue;
+        }
+        let updated = val.get("updated_at").and_then(|v| v.as_u64()).unwrap_or(0);
+        if updated > 0 && now.saturating_sub(updated) > PROFILE_TTL_SECS {
+            continue;
+        }
+        if let Some(mode_str) = val.get("mode").and_then(|v| v.as_str()) {
+            out.insert(
+                host.to_ascii_lowercase(),
+                SplitMode::from_str_name(mode_str, 32),
+            );
+        }
+    }
+    out
 }
 
 pub fn load_cached_mode() -> Option<SplitMode> {
@@ -154,30 +207,74 @@ pub fn load_cached_mode() -> Option<SplitMode> {
     load_cached_mode_for_key(&path, &net_key)
 }
 
-pub fn save_cached_mode(mode: SplitMode) {
-    let Some(path) = config_path() else { return };
+pub fn load_domain_profiles() -> HashMap<String, SplitMode> {
+    let Some(path) = config_path() else {
+        return HashMap::new();
+    };
+    let net_key = local_network_key();
+    load_domain_profiles_for_key(&path, &net_key)
+}
+
+pub fn save_profile_to_path(
+    path: &std::path::Path,
+    net_key: &str,
+    host_key: &str,
+    mode: SplitMode,
+    success_rate: f64,
+    median_latency_ms: u64,
+) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let mut json = fs::read_to_string(&path)
+    let mut json = fs::read_to_string(path)
         .ok()
         .and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok())
         .unwrap_or_else(|| serde_json::json!({}));
 
-    let net_key = local_network_key();
     if let Some(obj) = json.as_object_mut() {
-        obj.insert("mode".into(), serde_json::json!(mode.as_str()));
+        obj.insert("schema_version".into(), serde_json::json!(2));
         let nets = obj
             .entry("networks")
             .or_insert_with(|| serde_json::json!({}));
         if let Some(nobj) = nets.as_object_mut() {
-            nobj.insert(net_key, serde_json::json!(mode.as_str()));
+            // Migrate v1 string entry if present
+            if nobj.get(net_key).is_some_and(|v| v.is_string()) {
+                nobj.insert(net_key.to_string(), serde_json::json!({}));
+            }
+            let net_map = nobj
+                .entry(net_key.to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(dobj) = net_map.as_object_mut() {
+                if dobj.len() >= MAX_DOMAINS_PER_NET && !dobj.contains_key(host_key) {
+                    if let Some(first_k) = dobj.keys().find(|k| *k != "_default").cloned() {
+                        dobj.remove(&first_k);
+                    }
+                }
+                dobj.insert(
+                    host_key.to_ascii_lowercase(),
+                    serde_json::json!({
+                        "mode": mode.as_str(),
+                        "success_rate": success_rate,
+                        "median_latency_ms": median_latency_ms,
+                        "updated_at": now_unix_secs(),
+                    }),
+                );
+            }
         }
     }
-    let _ = fs::write(
-        path,
-        serde_json::to_string_pretty(&json).unwrap_or_default(),
-    );
+    let tmp = path.with_extension("tmp");
+    if let Ok(s) = serde_json::to_string_pretty(&json) {
+        if fs::write(&tmp, &s).is_ok() && fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            let _ = fs::write(path, &s);
+        }
+    }
+}
+
+pub fn save_cached_mode(mode: SplitMode) {
+    let Some(path) = config_path() else { return };
+    let net_key = local_network_key();
+    save_profile_to_path(&path, &net_key, "_default", mode, 1.0, 0);
 }
 
 fn build_tls_connector() -> TlsConnector {
@@ -213,33 +310,47 @@ async fn probe_tls_handshake(
     let got_server_tls_in = got_server_tls.clone();
 
     let pump_out = tokio::spawn(async move {
-        let mut first = true;
-        let mut buf = [0u8; 16384];
+        let mut hello_buf = BytesMut::with_capacity(4096);
+        let mut sent_first = false;
+        let mut buf = [0u8; 8192];
         while let Ok(n) = net_r.read(&mut buf).await {
             if n == 0 {
                 break;
             }
-            if first && buf[0] == 0x16 && buf[1] == 0x03 {
-                first = false;
-                let transformed = transform_hello(&buf[..n], mode);
-                if matches!(mode, SplitMode::TcpFrag(_) | SplitMode::TlsAndTcpCombo)
-                    && transformed.len() > 2
-                {
-                    if tcp_w.write_all(&transformed[..2]).await.is_err() {
+            if !sent_first {
+                hello_buf.extend_from_slice(&buf[..n]);
+                if hello_buf.len() >= 5 && hello_buf[0] == 0x16 && hello_buf[1] == 0x03 {
+                    let rec_len = u16::from_be_bytes([hello_buf[3], hello_buf[4]]) as usize;
+                    if hello_buf.len() < 5 + rec_len {
+                        continue;
+                    }
+                    sent_first = true;
+                    let transformed = transform_hello(&hello_buf, mode);
+                    if matches!(mode, SplitMode::TcpFrag(_) | SplitMode::TlsAndTcpCombo)
+                        && transformed.len() > 2
+                    {
+                        let split_at = match mode {
+                            SplitMode::TcpFrag(b) => b.min(transformed.len()),
+                            _ => 2.min(transformed.len()),
+                        };
+                        if tcp_w.write_all(&transformed[..split_at]).await.is_err() {
+                            break;
+                        }
+                        let _ = tcp_w.flush().await;
+                        if tcp_w.write_all(&transformed[split_at..]).await.is_err() {
+                            break;
+                        }
+                    } else if tcp_w.write_all(&transformed).await.is_err() {
                         break;
                     }
-                    let _ = tcp_w.flush().await;
-                    if tcp_w.write_all(&transformed[2..]).await.is_err() {
+                } else if hello_buf.len() >= 5 {
+                    sent_first = true;
+                    if tcp_w.write_all(&hello_buf).await.is_err() {
                         break;
                     }
-                } else if tcp_w.write_all(&transformed).await.is_err() {
-                    break;
                 }
-            } else {
-                first = false;
-                if tcp_w.write_all(&buf[..n]).await.is_err() {
-                    break;
-                }
+            } else if tcp_w.write_all(&buf[..n]).await.is_err() {
+                break;
             }
         }
     });
@@ -334,7 +445,6 @@ pub async fn discover_best_mode(resolver: &DohResolver) -> SplitMode {
         return SplitMode::RecordSplit(32);
     }
 
-    // First test direct connection without splitting
     let mut direct_ok = 0usize;
     for &(host, ip) in &host_ips {
         if probe_tls_handshake(&connector, host, ip, SplitMode::None)
@@ -430,13 +540,24 @@ mod tests {
     }
 
     #[test]
-    fn unknown_network_returns_none_from_cache() {
-        let tmp = std::env::temp_dir().join("ddpi-test-netcache.json");
+    fn schema_v2_and_v1_migration_work() {
+        let tmp = std::env::temp_dir().join("ddpi-test-v2-cache.json");
+        let _ = fs::remove_file(&tmp);
         fs::write(&tmp, r#"{"networks":{"net_000000000000":"sni-split"}}"#).unwrap();
         assert_eq!(
             load_cached_mode_for_key(&tmp, "net_000000000000"),
             Some(SplitMode::SniSplit)
         );
+        save_profile_to_path(
+            &tmp,
+            "net_000000000000",
+            "discord.com",
+            SplitMode::RecordSplit(16),
+            1.0,
+            42,
+        );
+        let map = load_domain_profiles_for_key(&tmp, "net_000000000000");
+        assert_eq!(map.get("discord.com"), Some(&SplitMode::RecordSplit(16)));
         assert_eq!(load_cached_mode_for_key(&tmp, "net_111111111111"), None);
         let _ = fs::remove_file(&tmp);
     }

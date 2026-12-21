@@ -19,7 +19,7 @@ use bytes::BytesMut;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::doh::DohResolver;
 use crate::tls_split::{parse_connect_target, send_with_mode, SplitMode, DEFAULT_TLS_CHUNK_SIZE};
@@ -94,6 +94,7 @@ const MAX_HELLO_BYTES: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_SHUTDOWN: Duration = Duration::from_secs(5 * 60);
+const MAX_CONCURRENT_CONNS: usize = 256;
 const PREWARM_HOSTS: &[&str] = &[
     "discord.com",
     "gateway.discord.gg",
@@ -325,9 +326,12 @@ async fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
         let (cache_size, cache_hits, cache_misses) = state.resolver.stats().await;
         let body = serde_json::json!({
             "status": "ok",
+            "version": VERSION,
             "uptimeSec": state.started_at.elapsed().as_secs(),
             "activeSockets": state.active_sockets.load(Ordering::Relaxed),
             "totalConnections": state.total_connections.load(Ordering::Relaxed),
+            "activeMode": state.current_mode().as_str(),
+            "scanning": state.rescan_in_progress.load(Ordering::Relaxed),
             "cacheSize": cache_size,
             "cacheHits": cache_hits,
             "cacheMisses": cache_misses,
@@ -371,7 +375,7 @@ async fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
 
     if method != "CONNECT" {
         let _ = client
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOK\n")
+            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nAllow: CONNECT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
         return;
     }
@@ -625,6 +629,10 @@ async fn main() {
     };
 
     let state = ProxyState::new(initial_mode, auth.clone());
+    for (h, m) in auto::load_domain_profiles() {
+        state.set_mode_for_host(&h, m);
+    }
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
     if mode_arg.is_none()
         && (auto_mode || cached_mode.is_none() || cached_mode == Some(SplitMode::None))
@@ -725,7 +733,9 @@ async fn main() {
             res = listener.accept() => {
                 if let Ok((stream, _)) = res {
                     let s = state.clone();
+                    let sem = conn_sem.clone();
                     tokio::spawn(async move {
+                        let Ok(_permit) = sem.try_acquire_owned() else { return };
                         handle_client(stream, s).await;
                     });
                 }

@@ -1,6 +1,19 @@
 use std::fs;
 use std::process::Command;
 
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn curl_cmd() -> Command {
+    let mut cmd = Command::new("curl");
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 use rustls::crypto::aws_lc_rs::default_provider;
 
 const REPO_API: &str = "https://api.github.com/repos/dante1465/ddpi/releases/latest";
@@ -131,7 +144,7 @@ pub fn run_self_update(current_version: &str) -> Result<String, String> {
     let asset_name = platform_asset_name().ok_or("Unsupported platform for self-update")?;
     let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
 
-    let mut cmd = Command::new("curl");
+    let mut cmd = curl_cmd();
     cmd.args(["-fsSL", "-H", "User-Agent: ddpi-updater", REPO_API]);
     let output = cmd
         .output()
@@ -168,7 +181,7 @@ pub fn run_self_update(current_version: &str) -> Result<String, String> {
         .and_then(|a| a.get("browser_download_url").and_then(|v| v.as_str()))
         .ok_or("SHA256SUMS.txt not found in release; aborting update")?;
 
-    let sums_out = Command::new("curl")
+    let sums_out = curl_cmd()
         .args(["-fsSL", sums_url])
         .output()
         .map_err(|e| format!("Failed to download SHA256SUMS.txt: {e}"))?;
@@ -180,7 +193,7 @@ pub fn run_self_update(current_version: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{asset_name} not listed in SHA256SUMS.txt; aborting update"))?;
 
     let tmp_path = current_exe.with_extension("new");
-    let dl = Command::new("curl")
+    let dl = curl_cmd()
         .args(["-fsSL", "-o"])
         .arg(&tmp_path)
         .arg(download_url)

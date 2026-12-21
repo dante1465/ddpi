@@ -1,9 +1,9 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use crate::{connect_with_failover, read_and_forward_hello, tune_socket, ProxyState};
 
@@ -42,7 +42,6 @@ async fn handle_socks5_client(mut client: TcpStream, state: Arc<ProxyState>) {
         if client.write_all(&[0x05, 0x02]).await.is_err() {
             return;
         }
-        // RFC 1929 Username/Password subnegotiation
         if client.read_exact(&mut buf[..2]).await.is_err() || buf[0] != 0x01 {
             return;
         }
@@ -111,6 +110,53 @@ async fn handle_socks5_client(mut client: TcpStream, state: Arc<ProxyState>) {
     }
     let port = u16::from_be_bytes(port_b);
 
+    if cmd == 0x03 {
+        let Ok(peer_ip) = client.peer_addr().map(|a| a.ip()) else {
+            return;
+        };
+        // Bind to 0.0.0.0:0 (or [::]:0) so outbound UDP to external targets works
+        let bind_addr = if peer_ip.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let Ok(udp) = UdpSocket::bind(bind_addr).await else {
+            return;
+        };
+        let Ok(local_addr) = udp.local_addr() else {
+            return;
+        };
+        let p_bytes = local_addr.port().to_be_bytes();
+        let reply = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, p_bytes[0], p_bytes[1]];
+        if client.write_all(&reply).await.is_err() {
+            return;
+        }
+        let mut rbuf = vec![0u8; 65535];
+        let mut client_udp_addr: Option<SocketAddr> = None;
+        loop {
+            tokio::select! {
+                _ = state.shutdown_notify.notified() => break,
+                res = client.read(&mut buf[..1]) => {
+                    if matches!(res, Ok(0) | Err(_)) { break; }
+                }
+                res = udp.recv_from(&mut rbuf) => {
+                    if let Ok((n, src)) = res {
+                        if src.ip() == peer_ip && n > 10 && rbuf[2] == 0x00 {
+                            client_udp_addr = Some(src);
+                            if let Some((target, header_len)) = parse_socks5_udp_header(&rbuf[..n], &state.resolver).await {
+                                let _ = udp.send_to(&rbuf[header_len..n], target).await;
+                            }
+                        } else if let Some(c_addr) = client_udp_addr {
+                            let pkt = build_socks5_udp_reply(src, &rbuf[..n]);
+                            let _ = udp.send_to(&pkt, c_addr).await;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     if cmd != 0x01 {
         let _ = client
             .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -141,8 +187,83 @@ async fn handle_socks5_client(mut client: TcpStream, state: Arc<ProxyState>) {
     }
 
     let hello_buf = BytesMut::with_capacity(2048);
-    if !read_and_forward_hello(&mut client, &mut remote, hello_buf, state.current_mode()).await {
+    if !read_and_forward_hello(
+        &mut client,
+        &mut remote,
+        hello_buf,
+        state.mode_for_host(&host),
+    )
+    .await
+    {
         return;
     }
     let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+}
+
+pub async fn parse_socks5_udp_header(
+    pkt: &[u8],
+    resolver: &crate::doh::DohResolver,
+) -> Option<(SocketAddr, usize)> {
+    if pkt.len() < 10 {
+        return None;
+    }
+    match pkt[3] {
+        0x01 => {
+            let ip = Ipv4Addr::new(pkt[4], pkt[5], pkt[6], pkt[7]);
+            let port = u16::from_be_bytes([pkt[8], pkt[9]]);
+            Some((SocketAddr::new(IpAddr::V4(ip), port), 10))
+        }
+        0x04 if pkt.len() >= 22 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&pkt[4..20]);
+            let port = u16::from_be_bytes([pkt[20], pkt[21]]);
+            Some((SocketAddr::new(IpAddr::V6(octets.into()), port), 22))
+        }
+        0x03 => {
+            let dlen = pkt[4] as usize;
+            if pkt.len() < 5 + dlen + 2 {
+                return None;
+            }
+            let host = std::str::from_utf8(&pkt[5..5 + dlen]).ok()?;
+            let port = u16::from_be_bytes([pkt[5 + dlen], pkt[6 + dlen]]);
+            let ips = resolver.resolve(host).await.ok()?;
+            let ip = *ips.first()?;
+            Some((SocketAddr::new(ip, port), 5 + dlen + 2))
+        }
+        _ => None,
+    }
+}
+
+pub fn build_socks5_udp_reply(src: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(22 + payload.len());
+    pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
+    match src {
+        SocketAddr::V4(v4) => {
+            pkt.push(0x01);
+            pkt.extend_from_slice(&v4.ip().octets());
+            pkt.extend_from_slice(&v4.port().to_be_bytes());
+        }
+        SocketAddr::V6(v6) => {
+            pkt.push(0x04);
+            pkt.extend_from_slice(&v6.ip().octets());
+            pkt.extend_from_slice(&v6.port().to_be_bytes());
+        }
+    }
+    pkt.extend_from_slice(payload);
+    pkt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn socks5_udp_header_round_trip() {
+        let resolver = crate::doh::DohResolver::new(4);
+        let addr: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let pkt = build_socks5_udp_reply(addr, b"hello");
+        let (parsed, hlen) = parse_socks5_udp_header(&pkt, &resolver).await.unwrap();
+        assert_eq!(parsed, addr);
+        assert_eq!(&pkt[hlen..], b"hello");
+    }
 }
