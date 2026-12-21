@@ -135,16 +135,25 @@ pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
         } else if *id == id_log {
             if let Some(p) = logger::log_path() {
                 #[cfg(target_os = "windows")]
-                let _ = std::process::Command::new("notepad.exe").arg(p).spawn();
+                let _ = crate::process::gui_command("notepad.exe", "open_log")
+                    .arg(p)
+                    .spawn();
                 #[cfg(target_os = "macos")]
-                let _ = std::process::Command::new("open").arg(p).spawn();
+                let _ = crate::process::gui_command("open", "open_log")
+                    .arg(p)
+                    .spawn();
                 #[cfg(target_os = "linux")]
-                let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+                let _ = crate::process::gui_command("xdg-open", "open_log")
+                    .arg(p)
+                    .spawn();
             }
         } else if *id == id_restore {
             discord::restore_discord_settings();
         } else if *id == id_update {
-            let _ = updater::run_self_update(VERSION);
+            std::thread::spawn(|| match updater::run_self_update(VERSION) {
+                Ok(msg) => logger::log_error("updater", &msg),
+                Err(e) => logger::log_error("updater", &format!("update failed: {e}")),
+            });
         } else if *id == id_exit {
             state.trigger_shutdown();
             return true;

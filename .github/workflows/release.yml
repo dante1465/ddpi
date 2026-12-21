@@ -64,10 +64,32 @@ jobs:
         shell: bash
         run: |
           if [ "${{ matrix.os }}" = "macos-latest" ]; then
-            mkdir -p ddpi.app/Contents/MacOS
+            PKG_VER=$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)
+            mkdir -p ddpi.app/Contents/MacOS ddpi.app/Contents/Resources
             cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" ddpi.app/Contents/MacOS/ddpi
             chmod +x ddpi.app/Contents/MacOS/ddpi
-            cat > ddpi.app/Contents/Info.plist <<'EOF'
+            python3 - <<'PY'
+          import struct, zlib
+          w, h = 256, 256
+          raw = bytearray()
+          for y in range(h):
+              raw.append(0)
+              for x in range(w):
+                  dx, dy = x - 128, y - 128
+                  if dx*dx + dy*dy < 110*110:
+                      raw.extend((88, 101, 242, 255))
+                  else:
+                      raw.extend((0, 0, 0, 0))
+          def chunk(t, d):
+              return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+          png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(bytes(raw))) + chunk(b'IEND', b'')
+          open('icon_256.png', 'wb').write(png)
+          PY
+            mkdir -p AppIcon.iconset
+            sips -z 128 128 icon_256.png --out AppIcon.iconset/icon_128x128.png >/dev/null
+            cp icon_256.png AppIcon.iconset/icon_256x256.png
+            iconutil -c icns AppIcon.iconset -o ddpi.app/Contents/Resources/AppIcon.icns
+            cat > ddpi.app/Contents/Info.plist <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -76,6 +98,10 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.dante1465.ddpi</string>
             <key>CFBundleName</key><string>ddpi</string>
             <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${PKG_VER}</string>
+            <key>CFBundleVersion</key><string>${PKG_VER}</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
             <key>LSUIElement</key><true/>
           </dict>
           </plist>
@@ -83,14 +109,18 @@ jobs:
             mkdir -p dmg_root
             cp -R ddpi.app dmg_root/
             ln -s /Applications dmg_root/Applications
-            hdiutil create -volname "ddpi" -srcfolder dmg_root -ov -format UDZO "${{ matrix.asset }}"
+            hdiutil create -volname "ddpi" -srcfolder dmg_root -ov -format UDZO "ddpi-macos-arm64.dmg"
+            zip -r "ddpi-macos-arm64.zip" ddpi.app
           else
             cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${{ matrix.asset }}"
           fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}
+          path: |
+            ${{ matrix.asset }}
+            ddpi-macos-arm64.zip
+          if-no-files-found: ignore
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
@@ -101,9 +131,14 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Generate checksums
+      - name: Verify updater targets and generate checksums
         working-directory: dist
-        run: sha256sum * > SHA256SUMS.txt
+        run: |
+          test -f ddpi-windows-x64.exe
+          test -f ddpi-linux-x64
+          test -f ddpi-macos-arm64.dmg
+          test -f ddpi-macos-arm64.zip
+          sha256sum * > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*

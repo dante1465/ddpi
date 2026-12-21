@@ -4,6 +4,7 @@ mod auto;
 mod discord;
 mod doh;
 mod logger;
+mod process;
 mod socks5;
 mod tls_split;
 mod tray;

@@ -2,10 +2,7 @@ use std::fs;
 #[cfg(not(target_os = "windows"))]
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
+use std::process::Stdio;
 
 use crate::logger;
 
@@ -312,17 +309,15 @@ pub fn launch_discord_clean(kill_existing: bool, port: u16) {
     if kill_existing {
         #[cfg(target_os = "windows")]
         {
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            let _ = Command::new("taskkill.exe")
+            let _ = crate::process::hidden_command("taskkill.exe", "kill_discord")
                 .args(["/F", "/IM", &target.process_name])
-                .creation_flags(CREATE_NO_WINDOW)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = Command::new("pkill")
+            let _ = crate::process::hidden_command("pkill", "kill_discord")
                 .args(["-x", &target.process_name])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -330,7 +325,7 @@ pub fn launch_discord_clean(kill_existing: bool, port: u16) {
         }
     }
 
-    let _ = Command::new(&target.exe_path)
+    let _ = crate::process::gui_command(&target.exe_path.to_string_lossy(), "launch_discord")
         .arg(format!("--proxy-server=http://127.0.0.1:{port}"))
         .arg("--disable-quic")
         .stdin(Stdio::null())
@@ -365,7 +360,7 @@ pub fn launch_browser_isolated(port: u16) {
 
     for bin in candidates {
         if PathBuf::from(bin).is_file() {
-            let _ = Command::new(bin)
+            let _ = crate::process::gui_command(bin, "launch_browser")
                 .arg(format!("--proxy-server=http://127.0.0.1:{port}"))
                 .arg("--disable-quic")
                 .arg(format!("--user-data-dir={}", profile_dir.to_string_lossy()))
@@ -427,10 +422,8 @@ pub fn ensure_desktop_shortcut() {
         let ps = format!(
             "$s=(New-Object -COM WScript.Shell).CreateShortcut('{lnk_str}');$s.TargetPath='{exe_str}';$s.WorkingDirectory='{work_dir}';{icon_stmt}$s.Save()"
         );
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let _ = Command::new("powershell.exe")
+        let _ = crate::process::hidden_command("powershell.exe", "create_shortcut")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-            .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();

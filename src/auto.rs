@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -63,11 +62,8 @@ fn detect_local_ip() -> Option<String> {
 fn detect_gateway_mac(gw_ip: &str) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let out = Command::new("arp")
+        let out = crate::process::hidden_command("arp", "gateway_mac")
             .args(["-a", gw_ip])
-            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
@@ -84,7 +80,10 @@ fn detect_gateway_mac(gw_ip: &str) -> Option<String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let out = Command::new("arp").args(["-n", gw_ip]).output().ok()?;
+        let out = crate::process::hidden_command("arp", "gateway_mac")
+            .args(["-n", gw_ip])
+            .output()
+            .ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
             if line.contains(gw_ip) {
@@ -102,11 +101,8 @@ fn detect_gateway_mac(gw_ip: &str) -> Option<String> {
 fn detect_local_gateway() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let out = Command::new("route")
+        let out = crate::process::hidden_command("route", "local_gateway")
             .args(["PRINT", "0.0.0.0"])
-            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
@@ -120,7 +116,7 @@ fn detect_local_gateway() -> Option<String> {
     }
     #[cfg(target_os = "linux")]
     {
-        let out = Command::new("ip")
+        let out = crate::process::hidden_command("ip", "local_gateway")
             .args(["route", "show", "default"])
             .output()
             .ok()?;
@@ -132,7 +128,7 @@ fn detect_local_gateway() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = Command::new("route")
+        let out = crate::process::hidden_command("route", "local_gateway")
             .args(["-n", "get", "default"])
             .output()
             .ok()?;
@@ -389,15 +385,17 @@ async fn probe_tls_handshake(
 pub async fn verify_direct_tls(resolver: &DohResolver) -> bool {
     let connector = build_tls_connector();
     for &host in PROBE_HOSTS {
-        if let Ok(ips) = resolver.resolve(host).await {
-            if let Some(&ip) = ips.first() {
-                if probe_tls_handshake(&connector, host, ip, SplitMode::None)
-                    .await
-                    .is_none()
-                {
-                    return false;
-                }
-            }
+        let Ok(ips) = resolver.resolve(host).await else {
+            return false;
+        };
+        let Some(&ip) = ips.first() else {
+            return false;
+        };
+        if probe_tls_handshake(&connector, host, ip, SplitMode::None)
+            .await
+            .is_none()
+        {
+            return false;
         }
     }
     true
