@@ -45,6 +45,18 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Smoke test binary with tray
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+            xvfb-run -a "$BIN" --no-launch &
+          else
+            "$BIN" --no-launch &
+          fi
+          sleep 2
+          curl -fsS http://127.0.0.1:8888/__health
+          "$BIN" --stop
       - name: Prepare release asset
         shell: bash
         run: cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${{ matrix.asset }}"

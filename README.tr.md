@@ -41,6 +41,24 @@ SNI tabanlı DPI filtrelemesi uygulayan ağlarda masaüstü Discord istemcisinin
   ./ddpi-*
   ```
 
+## Kurulum ve Kullanım Rehberi (Tutorial)
+
+1. **Discord zaten kuruluysa:** İşletim sisteminize uygun `ddpi` dosyasını indirip çalıştırın. İlk açılışta ağınızı otomatik tarar, en hızlı modu önbelleğe alır, masaüstüne kısayol oluşturur ve Discord'u açar.
+2. **Discord ilk defa kurulacaksa:** `ddpi --browser` komutuyla izole tarayıcıyı açıp `discord.com/download` üzerinden Discord'u indirip kurun, ardından `ddpi` çalıştırın.
+
+### Sistem Tepsisi (Sağ Tık) Menüsü
+
+Sağ alttaki `ddpi` ikonuna sağ tıkladığınızda şu seçenekler yer alır:
+- **ddpi v1.4.1 — Active (:8888):** Aktif sürümü ve yerel portu gösterir.
+- **Launch Discord:** Discord'u `ddpi` üzerinden başlatır.
+- **Launch Browser:** Chrome/Edge/Brave tarayıcısını izole oturumla `ddpi` üzerinden açar.
+- **Split Mode:** Paket bölme stratejisini değiştirir (`record-32`, `sni-split`, `sni-small`, `random-split`, `tls-tcp-combo`).
+- **Re-scan Network (--auto):** Mevcut ağ için stratejileri yeniden tarar.
+- **Open Log File:** Sorun giderme için `ddpi.log` dosyasını açar.
+- **Restore Discord Settings:** Discord `settings.json` ayarlarını eski haline döndürür.
+- **Check for Updates:** GitHub Releases üzerinden SHA-256 doğrulamalı güncelleme kontrolü yapar.
+- **Exit:** Ayarları geri yükleyip `ddpi`'yi temiz şekilde kapatır.
+
 ### Komut satırı (CLI) seçenekleri
 
 ```sh

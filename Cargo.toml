@@ -1,6 +1,6 @@
 [package]
 name = "ddpi"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 description = "Lightweight local DoH + TLS record-splitting proxy for Discord on DPI-restricted networks"
 license = "GPL-3.0-only"
@@ -15,6 +15,9 @@ socket2 = "0.5"
 bytes = "1"
 tray-icon = "0.19"
 muda = "0.15"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
 
 [profile.release]
 opt-level = 3

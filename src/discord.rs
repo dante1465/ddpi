@@ -99,19 +99,27 @@ pub fn ensure_fail_open_in_dir(
         .ok_or("settings.json is not a JSON object")?;
     let already_ok = obj.get(KEY_SKIP).and_then(|v| v.as_bool()) == Some(true)
         && obj.get(KEY_DEADLINE).and_then(|v| v.as_u64()) == Some(1);
-    if already_ok {
-        return Ok(());
-    }
 
     // Only write backup if it does not already exist
     if !backup_file.exists() {
-        let backup = serde_json::json!({
-            KEY_SKIP: obj.get(KEY_SKIP).cloned().unwrap_or(serde_json::Value::Null),
-            KEY_DEADLINE: obj.get(KEY_DEADLINE).cloned().unwrap_or(serde_json::Value::Null),
-        });
+        let backup = if already_ok {
+            serde_json::json!({
+                KEY_SKIP: serde_json::Value::Null,
+                KEY_DEADLINE: serde_json::Value::Null,
+            })
+        } else {
+            serde_json::json!({
+                KEY_SKIP: obj.get(KEY_SKIP).cloned().unwrap_or(serde_json::Value::Null),
+                KEY_DEADLINE: obj.get(KEY_DEADLINE).cloned().unwrap_or(serde_json::Value::Null),
+            })
+        };
         if let Ok(b_str) = serde_json::to_string_pretty(&backup) {
             atomic_write(&backup_file.to_path_buf(), &b_str)?;
         }
+    }
+
+    if already_ok {
+        return Ok(());
     }
 
     obj.insert(KEY_SKIP.into(), serde_json::Value::Bool(true));
@@ -501,6 +509,32 @@ mod tests {
         let res = ensure_fail_open_in_dir(&tmp, &backup);
         assert!(res.is_err());
         assert_eq!(fs::read_to_string(&settings).unwrap(), "{ invalid json !!!");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn backup_created_even_when_already_set_to_ddpi_values() {
+        let tmp = std::env::temp_dir().join("ddpi-test-backup-already");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let settings = tmp.join("settings.json");
+        let backup = tmp.join("backup.json");
+
+        fs::write(
+            &settings,
+            r#"{"SKIP_HOST_UPDATE":true,"DESKTOP_TTI_UPDATE_CHECK_DEADLINE_MS":1}"#,
+        )
+        .unwrap();
+        ensure_fail_open_in_dir(&tmp, &backup).unwrap();
+        assert!(backup.exists());
+
+        restore_fail_open_in_dir(&tmp, &backup).unwrap();
+        let restored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert!(restored.get("SKIP_HOST_UPDATE").is_none());
+        assert!(restored
+            .get("DESKTOP_TTI_UPDATE_CHECK_DEADLINE_MS")
+            .is_none());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

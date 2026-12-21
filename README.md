@@ -41,6 +41,24 @@ Download the binary for your OS from [Releases](../../releases):
   ./ddpi-*
   ```
 
+## Tutorial (First-Time Setup)
+
+1. **If Discord is already installed:** Download `ddpi` for your OS and run it. On first launch it scans your network, caches the fastest mode, creates a desktop shortcut, and opens Discord.
+2. **If Discord is not installed yet:** Run `ddpi --browser` to open an isolated browser window, download Discord from `discord.com/download`, install it, and then run `ddpi`.
+
+### System Tray Menu
+
+Right-click the `ddpi` icon in the system tray to access:
+- **ddpi v1.4.1 — Active (:8888):** Shows the active version and local HTTP port.
+- **Launch Discord:** Opens Discord routed through `ddpi`.
+- **Launch Browser:** Opens Chrome/Edge/Brave in an isolated session via `ddpi`.
+- **Split Mode:** Switch TLS/TCP splitting strategy (`record-32`, `sni-split`, `sni-small`, `random-split`, `tls-tcp-combo`).
+- **Re-scan Network (--auto):** Re-tests strategies on your current network.
+- **Open Log File:** Opens `ddpi.log` for troubleshooting.
+- **Restore Discord Settings:** Restores `settings.json` to its original state.
+- **Check for Updates:** Checks GitHub Releases and verifies SHA-256 before updating.
+- **Exit:** Restores settings and stops `ddpi` cleanly.
+
 ### CLI flags
 
 ```sh
