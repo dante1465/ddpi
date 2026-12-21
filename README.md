@@ -1,5 +1,7 @@
 # discord-bypass
 
+[English](README.md) | [Türkçe](README.tr.md)
+
 A minimal local HTTP CONNECT proxy written in Rust that lets the desktop Discord client connect on networks with SNI-based DPI filtering, without a VPN or system-wide proxy changes.
 
 ## How it works
