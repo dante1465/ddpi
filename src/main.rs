@@ -3,6 +3,7 @@
 mod discord;
 mod doh;
 mod tls_split;
+mod updater;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -16,7 +17,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
 use crate::doh::DohResolver;
-use crate::tls_split::{parse_connect_target, split_tls_records};
+use crate::tls_split::{parse_connect_target, split_tls_records, DEFAULT_TLS_CHUNK_SIZE};
+
+const VERSION: &str = "1.1";
 
 const LISTEN_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8888;
@@ -33,6 +36,7 @@ const PREWARM_HOSTS: &[&str] = &[
 
 struct ProxyState {
     resolver: DohResolver,
+    chunk_size: usize,
     active_sockets: AtomicUsize,
     total_connections: AtomicU64,
     started_at: Instant,
@@ -42,9 +46,10 @@ struct ProxyState {
 }
 
 impl ProxyState {
-    fn new() -> Arc<Self> {
+    fn new(chunk_size: usize) -> Arc<Self> {
         Arc::new(Self {
             resolver: DohResolver::new(512),
+            chunk_size,
             active_sockets: AtomicUsize::new(0),
             total_connections: AtomicU64::new(0),
             started_at: Instant::now(),
@@ -235,7 +240,7 @@ async fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
                 break;
             }
             if hello_buf.len() >= 5 + record_len {
-                let split = split_tls_records(&hello_buf);
+                let split = split_tls_records(&hello_buf, state.chunk_size);
                 if remote.write_all(&split).await.is_err() {
                     return;
                 }
@@ -258,8 +263,8 @@ async fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
     let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
 }
 
-async fn send_control(req: &str) -> Option<String> {
-    let addr: SocketAddr = format!("{LISTEN_HOST}:{DEFAULT_PORT}").parse().ok()?;
+async fn send_control(port: u16, req: &str) -> Option<String> {
+    let addr: SocketAddr = format!("{LISTEN_HOST}:{port}").parse().ok()?;
     let mut stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
         .await
         .ok()?
@@ -275,8 +280,56 @@ async fn send_control(req: &str) -> Option<String> {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("ddpi {VERSION}");
+        std::process::exit(0);
+    }
+
+    if args.iter().any(|a| a == "--update") {
+        match updater::run_self_update(VERSION) {
+            Ok(msg) => {
+                println!("{msg}");
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("Update failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.iter().any(|a| a == "--install-shortcut") {
+        discord::ensure_desktop_shortcut();
+        println!("Desktop shortcut checked/created.");
+        std::process::exit(0);
+    }
+
+    let mut port = DEFAULT_PORT;
+    let mut chunk_size = DEFAULT_TLS_CHUNK_SIZE;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--port" && i + 1 < args.len() {
+            if let Ok(p) = args[i + 1].parse::<u16>() {
+                if p > 0 {
+                    port = p;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if args[i] == "--chunk-size" && i + 1 < args.len() {
+            if let Ok(c) = args[i + 1].parse::<usize>() {
+                chunk_size = c.clamp(8, 256);
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
     if args.iter().any(|a| a == "--status") {
-        if let Some(body) = send_control("GET /__health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await {
+        if let Some(body) = send_control(port, "GET /__health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await {
             println!("{body}");
             std::process::exit(0);
         }
@@ -286,7 +339,7 @@ async fn main() {
 
     if args.iter().any(|a| a == "--stop") {
         let req = "POST /__shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Proxy-Control: shutdown\r\nConnection: close\r\n\r\n";
-        if send_control(req).await.is_some() {
+        if send_control(port, req).await.is_some() {
             println!("Proxy stopped cleanly.");
         } else {
             println!("Proxy is not running.");
@@ -296,14 +349,17 @@ async fn main() {
 
     let no_launch = args.iter().any(|a| a == "--no-launch");
     discord::ensure_discord_fail_open();
+    if !no_launch {
+        discord::ensure_desktop_shortcut();
+    }
 
-    let listener = match TcpListener::bind(format!("{LISTEN_HOST}:{DEFAULT_PORT}")).await {
+    let listener = match TcpListener::bind(format!("{LISTEN_HOST}:{port}")).await {
         Ok(l) => l,
         Err(_) => {
-            if let Some(body) = send_control("GET /__health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await {
+            if let Some(body) = send_control(port, "GET /__health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await {
                 if body.contains(r#""status":"ok""#) {
                     if !no_launch {
-                        discord::launch_discord_clean(false, DEFAULT_PORT);
+                        discord::launch_discord_clean(false, port);
                     }
                     return;
                 }
@@ -315,8 +371,8 @@ async fn main() {
         }
     };
 
-    let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
-    let state = ProxyState::new();
+    let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    let state = ProxyState::new(chunk_size);
 
     for &host in PREWARM_HOSTS {
         let s = state.clone();
@@ -373,7 +429,7 @@ mod tests {
     async fn health_and_bad_connect_integration() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let state = ProxyState::new();
+        let state = ProxyState::new(DEFAULT_TLS_CHUNK_SIZE);
         let srv_state = state.clone();
         tokio::spawn(async move {
             loop {

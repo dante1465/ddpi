@@ -1,4 +1,4 @@
-pub const TLS_CHUNK_SIZE: usize = 32;
+pub const DEFAULT_TLS_CHUNK_SIZE: usize = 32;
 
 pub fn parse_connect_target(authority: &str) -> Option<(String, u16)> {
     if authority.is_empty() {
@@ -33,26 +33,27 @@ pub fn parse_connect_target(authority: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
-pub fn split_tls_records(buf: &[u8]) -> Vec<u8> {
+pub fn split_tls_records(buf: &[u8], chunk_size: usize) -> Vec<u8> {
+    let chunk_size = chunk_size.clamp(8, 256);
     if buf.len() <= 10 || buf[0] != 0x16 || buf[1] != 0x03 {
         return buf.to_vec();
     }
     let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    if record_len <= TLS_CHUNK_SIZE || buf.len() < 5 + record_len {
+    if record_len <= chunk_size || buf.len() < 5 + record_len {
         return buf.to_vec();
     }
 
     let ver_major = buf[1];
     let ver_minor = buf[2];
     let trailing = &buf[5 + record_len..];
-    let num_chunks = record_len.div_ceil(TLS_CHUNK_SIZE);
+    let num_chunks = record_len.div_ceil(chunk_size);
 
     let mut out = Vec::with_capacity(record_len + num_chunks * 5 + trailing.len());
     let mut offset = 5;
     let mut remaining = record_len;
 
     while remaining > 0 {
-        let chunk_len = remaining.min(TLS_CHUNK_SIZE);
+        let chunk_len = remaining.min(chunk_size);
         let len_bytes = (chunk_len as u16).to_be_bytes();
         out.extend_from_slice(&[0x16, ver_major, ver_minor, len_bytes[0], len_bytes[1]]);
         out.extend_from_slice(&buf[offset..offset + chunk_len]);
@@ -93,7 +94,7 @@ mod tests {
         input.extend_from_slice(&payload);
         input.extend_from_slice(trailing);
 
-        let out = split_tls_records(&input);
+        let out = split_tls_records(&input, DEFAULT_TLS_CHUNK_SIZE);
         assert!(out.len() > input.len());
 
         let mut pos = 0;
@@ -103,7 +104,7 @@ mod tests {
             assert_eq!(out[pos + 1], 0x03);
             assert_eq!(out[pos + 2], 0x01);
             let len = u16::from_be_bytes([out[pos + 3], out[pos + 4]]) as usize;
-            assert!(len > 0 && len <= TLS_CHUNK_SIZE);
+            assert!(len > 0 && len <= DEFAULT_TLS_CHUNK_SIZE);
             reassembled.extend_from_slice(&out[pos + 5..pos + 5 + len]);
             pos += 5 + len;
         }
@@ -114,6 +115,6 @@ mod tests {
     #[test]
     fn non_tls_passthrough() {
         let req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        assert_eq!(split_tls_records(req), req);
+        assert_eq!(split_tls_records(req, DEFAULT_TLS_CHUNK_SIZE), req);
     }
 }

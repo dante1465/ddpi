@@ -203,3 +203,63 @@ pub fn launch_discord_clean(kill_existing: bool, port: u16) {
         .stderr(Stdio::null())
         .spawn();
 }
+
+pub fn ensure_desktop_shortcut() {
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(current_exe) = std::env::current_exe() else { return };
+        let Ok(user_profile) = std::env::var("USERPROFILE") else { return };
+        let desktop_candidates = [
+            PathBuf::from(&user_profile).join("OneDrive").join("Masaüstü"),
+            PathBuf::from(&user_profile).join("OneDrive").join("Desktop"),
+            PathBuf::from(&user_profile).join("Desktop"),
+        ];
+        let Some(desktop) = desktop_candidates.into_iter().find(|p| p.is_dir()) else { return };
+        let lnk_path = desktop.join("ddpi.lnk");
+        if lnk_path.exists() {
+            return;
+        }
+        let icon_path = std::env::var("LOCALAPPDATA")
+            .map(|l| PathBuf::from(l).join("Discord").join("app.ico"))
+            .ok()
+            .filter(|p| p.is_file());
+
+        let exe_str = current_exe.to_string_lossy().replace('\'', "''");
+        let lnk_str = lnk_path.to_string_lossy().replace('\'', "''");
+        let work_dir = current_exe
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\'', "''"))
+            .unwrap_or_default();
+        let icon_stmt = icon_path
+            .map(|p| format!("$s.IconLocation='{}';", p.to_string_lossy().replace('\'', "''")))
+            .unwrap_or_default();
+
+        let ps = format!(
+            "$s=(New-Object -COM WScript.Shell).CreateShortcut('{lnk_str}');$s.TargetPath='{exe_str}';$s.WorkingDirectory='{work_dir}';{icon_stmt}$s.Save()"
+        );
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let _ = Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(current_exe) = std::env::current_exe() else { return };
+        let Ok(home) = std::env::var("HOME") else { return };
+        let apps_dir = PathBuf::from(&home).join(".local/share/applications");
+        let desktop_file = apps_dir.join("ddpi.desktop");
+        if desktop_file.exists() {
+            return;
+        }
+        let _ = fs::create_dir_all(&apps_dir);
+        let content = format!(
+            "[Desktop Entry]\nType=Application\nName=ddpi\nExec={}\nIcon=discord\nTerminal=false\nCategories=Network;\n",
+            current_exe.to_string_lossy()
+        );
+        let _ = fs::write(&desktop_file, content);
+    }
+}
