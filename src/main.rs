@@ -3,6 +3,7 @@
 mod auto;
 mod discord;
 mod doh;
+mod logger;
 mod socks5;
 mod tls_split;
 mod tray;
@@ -10,7 +11,7 @@ mod updater;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -22,8 +23,69 @@ use tokio::sync::Notify;
 use crate::doh::DohResolver;
 use crate::tls_split::{parse_connect_target, send_with_mode, SplitMode, DEFAULT_TLS_CHUNK_SIZE};
 
-const VERSION: &str = "1.2";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_SOCKS_PORT: u16 = 1080;
+
+#[derive(Clone)]
+pub struct ProxyAuth {
+    pub user: String,
+    pub pass: String,
+}
+
+impl ProxyAuth {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let (u, p) = raw.split_once(':')?;
+        if u.is_empty() || p.is_empty() {
+            return None;
+        }
+        Some(Self {
+            user: u.to_string(),
+            pass: p.to_string(),
+        })
+    }
+
+    pub fn verify_http_basic(&self, header_val: &str) -> bool {
+        let Some(b64) = header_val.strip_prefix("Basic ").map(str::trim) else {
+            return false;
+        };
+        let expected = base64_encode(format!("{}:{}", self.user, self.pass).as_bytes());
+        b64 == expected
+    }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 3) << 4) | (b1 >> 4)] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((b1 & 0xf) << 2) | (b2 >> 6)] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[b2 & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn validate_bind_config(host: &str, auth: &Option<ProxyAuth>) -> Result<(), &'static str> {
+    let is_loopback = host
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false);
+    if !is_loopback && auth.is_none() {
+        return Err("Refusing to bind non-loopback --host without --proxy-auth user:pass (or DDPI_PROXY_AUTH)");
+    }
+    Ok(())
+}
 
 const LISTEN_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8888;
@@ -40,9 +102,12 @@ const PREWARM_HOSTS: &[&str] = &[
 
 pub struct ProxyState {
     pub resolver: DohResolver,
-    pub mode: SplitMode,
+    mode: RwLock<SplitMode>,
+    pub auth: Option<ProxyAuth>,
     active_sockets: AtomicUsize,
     total_connections: AtomicU64,
+    consecutive_failures: AtomicUsize,
+    rescan_in_progress: AtomicBool,
     started_at: Instant,
     shutting_down: AtomicBool,
     pub shutdown_notify: Notify,
@@ -50,12 +115,15 @@ pub struct ProxyState {
 }
 
 impl ProxyState {
-    fn new(mode: SplitMode) -> Arc<Self> {
+    fn new(mode: SplitMode, auth: Option<ProxyAuth>) -> Arc<Self> {
         Arc::new(Self {
             resolver: DohResolver::new(512),
-            mode,
+            mode: RwLock::new(mode),
+            auth,
             active_sockets: AtomicUsize::new(0),
             total_connections: AtomicU64::new(0),
+            consecutive_failures: AtomicUsize::new(0),
+            rescan_in_progress: AtomicBool::new(false),
             started_at: Instant::now(),
             shutting_down: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
@@ -63,9 +131,41 @@ impl ProxyState {
         })
     }
 
+    pub fn current_mode(&self) -> SplitMode {
+        *self.mode.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_mode(&self, new_mode: SplitMode) {
+        if let Ok(mut g) = self.mode.write() {
+            *g = new_mode;
+        }
+        auto::save_cached_mode(new_mode);
+    }
+
+    pub fn record_success(&self) {
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+    }
+
+    pub fn record_failure(self: &Arc<Self>) {
+        let count = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if count >= 5 && !self.rescan_in_progress.swap(true, Ordering::SeqCst) {
+            let s = self.clone();
+            tokio::spawn(async move {
+                logger::log_error(
+                    "auto",
+                    "Consecutive failures reached threshold; re-scanning network",
+                );
+                let best = auto::discover_best_mode(&s.resolver).await;
+                s.set_mode(best);
+                s.consecutive_failures.store(0, Ordering::Relaxed);
+                s.rescan_in_progress.store(false, Ordering::SeqCst);
+            });
+        }
+    }
+
     fn trigger_shutdown(&self) {
         if !self.shutting_down.swap(true, Ordering::SeqCst) {
-            discord::ensure_discord_fail_open();
+            discord::restore_discord_settings();
             self.shutdown_notify.notify_waiters();
         }
     }
@@ -102,7 +202,9 @@ pub async fn connect_with_failover(ips: &[IpAddr], port: u16) -> Option<(TcpStre
     for attempt in 0..2 {
         for &ip in ips {
             let addr = SocketAddr::new(ip, port);
-            if let Ok(Ok(stream)) = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            if let Ok(Ok(stream)) =
+                tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await
+            {
                 tune_socket(&stream);
                 return Some((stream, ip));
             }
@@ -120,8 +222,41 @@ pub async fn connect_with_failover(ips: &[IpAddr], port: u16) -> Option<(TcpStre
     None
 }
 
+pub async fn read_and_forward_hello(
+    client: &mut TcpStream,
+    remote: &mut TcpStream,
+    mut hello_buf: BytesMut,
+    mode: SplitMode,
+) -> bool {
+    loop {
+        if hello_buf.len() >= 5 {
+            if hello_buf[0] != 0x16 || hello_buf[1] != 0x03 {
+                return remote.write_all(&hello_buf).await.is_ok();
+            }
+            let record_len = u16::from_be_bytes([hello_buf[3], hello_buf[4]]) as usize;
+            if 5 + record_len > MAX_HELLO_BYTES {
+                return remote.write_all(&hello_buf).await.is_ok();
+            }
+            if hello_buf.len() >= 5 + record_len {
+                return send_with_mode(remote, &hello_buf, mode).await.is_ok();
+            }
+        }
+        if hello_buf.len() > MAX_HELLO_BYTES {
+            return remote.write_all(&hello_buf).await.is_ok();
+        }
+        match tokio::time::timeout(HELLO_TIMEOUT, client.read_buf(&mut hello_buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return false,
+            Ok(Ok(_)) => {}
+        }
+    }
+}
+
 async fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
     let _guard = SocketGuard::new(state.clone());
+    let peer_is_loopback = client
+        .peer_addr()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
     tune_socket(&client);
 
     let mut req_buf = BytesMut::with_capacity(2048);
@@ -148,7 +283,23 @@ async fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
     let method = parts.next().unwrap_or("");
     let target_str = parts.next().unwrap_or("");
 
-    if method == "GET" && target_str == "/__health" {
+    let mut has_origin = false;
+    let mut has_control = false;
+    let mut proxy_auth_header: Option<&str> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            if key == "origin" {
+                has_origin = true;
+            } else if key == "x-proxy-control" && v.trim() == "shutdown" {
+                has_control = true;
+            } else if key == "proxy-authorization" {
+                proxy_auth_header = Some(v.trim());
+            }
+        }
+    }
+
+    if peer_is_loopback && method == "GET" && target_str == "/__health" {
         let (cache_size, cache_hits, cache_misses) = state.resolver.stats().await;
         let body = serde_json::json!({
             "status": "ok",
@@ -169,28 +320,29 @@ async fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
         return;
     }
 
-    if method == "POST" && target_str == "/__shutdown" {
-        let mut has_origin = false;
-        let mut has_control = false;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let key = k.trim().to_ascii_lowercase();
-                if key == "origin" {
-                    has_origin = true;
-                } else if key == "x-proxy-control" && v.trim() == "shutdown" {
-                    has_control = true;
-                }
-            }
-        }
-        if !has_origin && has_control {
-            let body = r#"{"status":"shutting_down"}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = client.write_all(resp.as_bytes()).await;
-            state.trigger_shutdown();
+    if peer_is_loopback
+        && method == "POST"
+        && target_str == "/__shutdown"
+        && !has_origin
+        && has_control
+    {
+        let body = r#"{"status":"shutting_down"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        state.trigger_shutdown();
+        return;
+    }
+
+    if let Some(ref auth) = state.auth {
+        let ok = proxy_auth_header.is_some_and(|h| auth.verify_http_basic(h));
+        if !ok {
+            let _ = client
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"ddpi\"\r\nConnection: close\r\n\r\n")
+                .await;
             return;
         }
     }
@@ -209,14 +361,17 @@ async fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
     };
 
     let Ok(ips) = state.resolver.resolve(&host).await else {
+        state.record_failure();
         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
         return;
     };
 
     let Some((mut remote, good_ip)) = connect_with_failover(&ips, port).await else {
+        state.record_failure();
         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
         return;
     };
+    state.record_success();
     state.resolver.promote_ip(&host, good_ip).await;
 
     if client
@@ -227,40 +382,8 @@ async fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
         return;
     }
 
-    let mut hello_buf = req_buf;
-    loop {
-        if hello_buf.len() >= 5 {
-            if hello_buf[0] != 0x16 || hello_buf[1] != 0x03 {
-                if remote.write_all(&hello_buf).await.is_err() {
-                    return;
-                }
-                break;
-            }
-            let record_len = u16::from_be_bytes([hello_buf[3], hello_buf[4]]) as usize;
-            if 5 + record_len > MAX_HELLO_BYTES {
-                if remote.write_all(&hello_buf).await.is_err() {
-                    return;
-                }
-                break;
-            }
-            if hello_buf.len() >= 5 + record_len {
-                if send_with_mode(&mut remote, &hello_buf, state.mode).await.is_err() {
-                    return;
-                }
-                break;
-            }
-        }
-        if hello_buf.len() > MAX_HELLO_BYTES {
-            if remote.write_all(&hello_buf).await.is_err() {
-                return;
-            }
-            break;
-        }
-        match tokio::time::timeout(HELLO_TIMEOUT, client.read_buf(&mut hello_buf)).await {
-            Ok(Ok(0)) => return,
-            Ok(Ok(_)) => {}
-            Ok(Err(_)) | Err(_) => return,
-        }
+    if !read_and_forward_hello(&mut client, &mut remote, req_buf, state.current_mode()).await {
+        return;
     }
 
     let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
@@ -308,12 +431,55 @@ async fn main() {
         std::process::exit(0);
     }
 
+    if args.iter().any(|a| a == "--restore") {
+        discord::restore_discord_settings();
+        println!("Discord settings restored.");
+        std::process::exit(0);
+    }
+
+    if args.iter().any(|a| a == "--report") {
+        let mode = auto::load_cached_mode()
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_else(|| "none".into());
+        let log_tail = logger::log_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| {
+                let lines: Vec<&str> = s.lines().rev().take(30).collect();
+                lines.into_iter().rev().collect::<Vec<_>>().join("\n")
+            })
+            .unwrap_or_else(|| "(no log entries)".into());
+        let report = format!(
+            "ddpi diagnostic report\nversion: {VERSION}\nos: {}\narch: {}\nnetwork_key: {}\ncached_mode: {mode}\n\n--- recent log ---\n{log_tail}\n",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            auto::local_network_key()
+        );
+        let out_path = std::env::current_dir()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("ddpi-report.txt");
+        let _ = std::fs::write(&out_path, report);
+        println!("Diagnostic report written to {}", out_path.display());
+        std::process::exit(0);
+    }
+
+    let mut host = LISTEN_HOST.to_string();
     let mut port = DEFAULT_PORT;
     let mut socks_port = DEFAULT_SOCKS_PORT;
     let mut chunk_size = DEFAULT_TLS_CHUNK_SIZE;
     let mut mode_arg: Option<String> = None;
+    let mut auth_arg: Option<String> = std::env::var("DDPI_PROXY_AUTH").ok();
     let mut i = 1;
     while i < args.len() {
+        if args[i] == "--host" && i + 1 < args.len() {
+            host = args[i + 1].clone();
+            i += 2;
+            continue;
+        }
+        if args[i] == "--proxy-auth" && i + 1 < args.len() {
+            auth_arg = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        }
         if args[i] == "--port" && i + 1 < args.len() {
             if let Ok(p) = args[i + 1].parse::<u16>() {
                 if p > 0 {
@@ -348,7 +514,12 @@ async fn main() {
     }
 
     if args.iter().any(|a| a == "--status") {
-        if let Some(body) = send_control(port, "GET /__health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await {
+        if let Some(body) = send_control(
+            port,
+            "GET /__health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        {
             println!("{body}");
             std::process::exit(0);
         }
@@ -366,19 +537,40 @@ async fn main() {
         std::process::exit(0);
     }
 
+    let auth = auth_arg.as_deref().and_then(ProxyAuth::parse);
+    if let Err(msg) = validate_bind_config(&host, &auth) {
+        logger::log_error("bind", msg);
+        eprintln!("{msg}");
+        std::process::exit(1);
+    }
+    let is_loopback_bind = host
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false);
+    if !is_loopback_bind {
+        eprintln!("WARNING: ddpi is bound to a non-loopback address with authentication enabled.");
+    }
+
     let no_launch = args.iter().any(|a| a == "--no-launch");
     let browser_mode = args.iter().any(|a| a == "--browser");
     let auto_mode = args.iter().any(|a| a == "--auto");
     let no_tray = args.iter().any(|a| a == "--no-tray");
+    // Crash recovery: restore any leftover backup before applying fail-open
+    discord::restore_discord_settings();
     discord::ensure_discord_fail_open();
     if !no_launch {
         discord::ensure_desktop_shortcut();
     }
 
-    let listener = match TcpListener::bind(format!("{LISTEN_HOST}:{port}")).await {
+    let listener = match TcpListener::bind(format!("{host}:{port}")).await {
         Ok(l) => l,
         Err(_) => {
-            if let Some(body) = send_control(port, "GET /__health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await {
+            if let Some(body) = send_control(
+                port,
+                "GET /__health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            {
                 if body.contains(r#""status":"ok""#) {
                     if browser_mode {
                         discord::launch_browser_isolated(port);
@@ -388,9 +580,12 @@ async fn main() {
                     return;
                 }
             }
-            match TcpListener::bind(format!("{LISTEN_HOST}:0")).await {
+            match TcpListener::bind(format!("{host}:0")).await {
                 Ok(l) => l,
-                Err(_) => return,
+                Err(e) => {
+                    logger::log_error("bind", &format!("Failed to bind listener: {e}"));
+                    return;
+                }
             }
         }
     };
@@ -401,17 +596,21 @@ async fn main() {
         SplitMode::from_str_name(m, chunk_size)
     } else if auto_mode {
         auto::discover_best_mode(&temp_resolver).await
+    } else if let Some(cached) = auto::load_cached_mode() {
+        cached
     } else {
-        auto::load_cached_mode().unwrap_or(SplitMode::RecordSplit(chunk_size))
+        auto::discover_best_mode(&temp_resolver).await
     };
 
-    let state = ProxyState::new(chosen_mode);
+    let state = ProxyState::new(chosen_mode, auth.clone());
 
-    if let Ok(socks_listener) = TcpListener::bind(format!("{LISTEN_HOST}:{socks_port}")).await {
-        let s = state.clone();
-        tokio::spawn(async move {
-            socks5::run_socks5_server(socks_listener, s).await;
-        });
+    if is_loopback_bind || auth.is_some() {
+        if let Ok(socks_listener) = TcpListener::bind(format!("{host}:{socks_port}")).await {
+            let s = state.clone();
+            tokio::spawn(async move {
+                socks5::run_socks5_server(socks_listener, s).await;
+            });
+        }
     }
 
     if !no_tray && !no_launch {
@@ -475,7 +674,7 @@ mod tests {
     async fn health_and_bad_connect_integration() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let state = ProxyState::new(SplitMode::RecordSplit(DEFAULT_TLS_CHUNK_SIZE));
+        let state = ProxyState::new(SplitMode::RecordSplit(DEFAULT_TLS_CHUNK_SIZE), None);
         let srv_state = state.clone();
         tokio::spawn(async move {
             loop {
@@ -492,18 +691,30 @@ mod tests {
         });
 
         let mut s1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s1.write_all(b"GET /__health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await.unwrap();
+        s1.write_all(b"GET /__health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
         let mut resp = String::new();
         s1.read_to_string(&mut resp).await.unwrap();
         assert!(resp.contains("200 OK"));
         assert!(resp.contains(r#""status":"ok""#));
 
         let mut s2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s2.write_all(b"CONNECT badhost:99999 HTTP/1.1\r\nHost: badhost:99999\r\n\r\n").await.unwrap();
+        s2.write_all(b"CONNECT badhost:99999 HTTP/1.1\r\nHost: badhost:99999\r\n\r\n")
+            .await
+            .unwrap();
         let mut resp2 = String::new();
         s2.read_to_string(&mut resp2).await.unwrap();
         assert!(resp2.contains("400 Bad Request"));
 
         state.trigger_shutdown();
+    }
+
+    #[test]
+    fn non_loopback_bind_requires_auth() {
+        assert!(validate_bind_config("0.0.0.0", &None).is_err());
+        assert!(validate_bind_config("127.0.0.1", &None).is_ok());
+        let auth = ProxyAuth::parse("u:p");
+        assert!(validate_bind_config("0.0.0.0", &auth).is_ok());
     }
 }

@@ -14,7 +14,7 @@ A minimal local HTTP CONNECT proxy written in Rust that lets the desktop Discord
 
 - **Local proxy only:** Does not encrypt traffic, does not hide your IP, and is not a VPN.
 - **No admin/root required:** Runs in user space without kernel drivers or system-wide proxy changes.
-- **Zero impact on other apps:** Only Discord (`Discord`, `DiscordPTB`, or `DiscordCanary`) is launched with `--proxy-server`. Games and browsers use your direct connection.
+- **Zero impact on other apps:** Only Discord (`Discord`, `DiscordPTB`, or `DiscordCanary`) is launched with `--proxy-server` (TCP/UI/text). Games and browsers use your direct connection. Note: `ddpi` proxies TCP traffic only (no UDP/WebRTC voice relay).
 
 | | ddpi | VPN | Kernel DPI tools |
 |---|---|---|---|
@@ -47,14 +47,17 @@ Download the binary for your OS from [Releases](../../releases):
 ddpi --auto               # Probe strategies on discord.com and cache the fastest one
 ddpi --mode sni-split     # Strategy: record-32 | record-16 | sni-split | tcp-frag-2 | combo
 ddpi --browser            # Launch Chrome/Edge/Brave in an isolated session via ddpi
-ddpi --no-launch          # Start HTTP (:8888) + SOCKS5/UDP (:1080) without launching Discord
+ddpi --no-launch          # Start HTTP (:8888) + SOCKS5 TCP (:1080) without launching Discord
 ddpi --no-tray            # Disable the system tray icon
+ddpi --host 127.0.0.1     # Bind address (non-loopback requires --proxy-auth or DDPI_PROXY_AUTH)
+ddpi --proxy-auth u:p     # Require Basic/SOCKS5 auth (or set DDPI_PROXY_AUTH=u:p)
 ddpi --port 8888          # Custom HTTP CONNECT port (default: 8888)
-ddpi --socks-port 1080    # Custom SOCKS5 + UDP Associate port (default: 1080)
+ddpi --socks-port 1080    # Custom SOCKS5 TCP port (default: 1080)
 ddpi --chunk-size 32      # Set TLS record split size in bytes (8..256, default: 32)
 ddpi --status             # Print JSON health/cache metrics from the running instance
 ddpi --stop               # Gracefully stop the running instance
-ddpi --update             # Check GitHub Releases and update ddpi in place
+ddpi --restore            # Restore original Discord settings.json keys
+ddpi --update             # Check GitHub Releases and verify SHA-256 (integrity check, not a cryptographic signature)
 ddpi --install-shortcut   # Create the desktop shortcut/launcher
 ddpi --version            # Print version
 ```
@@ -69,6 +72,15 @@ cargo build --release
 ```
 
 The compiled binary is written to `target/release/ddpi` (`.exe` on Windows).
+
+## Tested Networks
+
+| Provider | Date | Version | DPI Block | Text | Voice | Mode |
+|---|---|---|---|---|---|---|
+| Vodafone TR | 2026-12-21 | v1.4 | Yes | Pass | Pass (direct UDP) | `record-32` |
+| Superonline | — | — | — | Not tested | Not tested | — |
+| Turk Telekom | — | — | — | Not tested | Not tested | — |
+| TurkNet | — | — | — | Not tested | Not tested | — |
 
 ## License
 

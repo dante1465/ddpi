@@ -14,7 +14,7 @@ SNI tabanlı DPI filtrelemesi uygulayan ağlarda masaüstü Discord istemcisinin
 
 - **Yalnızca yerel proxy'dir:** Trafiği şifrelemez, IP adresinizi gizlemez ve bir VPN değildir.
 - **Yönetici / root yetkisi gerekmez:** Çekirdek sürücüsü kurmadan ve sistem proxy ayarını değiştirmeden kullanıcı alanında çalışır.
-- **Diğer uygulamalara sıfır etki:** Yalnızca Discord (`Discord`, `DiscordPTB` veya `DiscordCanary`) `--proxy-server` ile başlatılır. Oyunlar ve tarayıcılar doğrudan bağlantınızı kullanır.
+- **Diğer uygulamalara sıfır etki:** Yalnızca Discord (`Discord`, `DiscordPTB` veya `DiscordCanary`) `--proxy-server` ile başlatılır (TCP/arayüz/metin). Oyunlar ve tarayıcılar doğrudan bağlantınızı kullanır. Not: `ddpi` yalnızca TCP trafiğini yönlendirir (UDP/WebRTC ses rölesi içermez).
 
 | | ddpi | VPN | Çekirdek DPI araçları |
 |---|---|---|---|
@@ -47,14 +47,17 @@ SNI tabanlı DPI filtrelemesi uygulayan ağlarda masaüstü Discord istemcisinin
 ddpi --auto               # Stratejileri discord.com üzerinde test edip en hızlısını önbelleğe alır
 ddpi --mode sni-split     # Strateji: record-32 | record-16 | sni-split | tcp-frag-2 | combo
 ddpi --browser            # Chrome/Edge/Brave'i izole bir oturumda ddpi üzerinden başlatır
-ddpi --no-launch          # Discord'u başlatmadan HTTP (:8888) + SOCKS5/UDP (:1080) çalıştırır
+ddpi --no-launch          # Discord'u başlatmadan HTTP (:8888) + SOCKS5 TCP (:1080) çalıştırır
 ddpi --no-tray            # Sistem tepsisi ikonunu devre dışı bırakır
+ddpi --host 127.0.0.1     # Dinlenecek IP (loopback dışı için --proxy-auth veya DDPI_PROXY_AUTH gerekir)
+ddpi --proxy-auth u:p     # HTTP/SOCKS5 kimlik doğrulaması (veya DDPI_PROXY_AUTH=u:p)
 ddpi --port 8888          # Özel HTTP CONNECT portu (varsayılan: 8888)
-ddpi --socks-port 1080    # Özel SOCKS5 + UDP Associate portu (varsayılan: 1080)
+ddpi --socks-port 1080    # Özel SOCKS5 TCP portu (varsayılan: 1080)
 ddpi --chunk-size 32      # TLS kayıt bölme boyutunu bayt olarak ayarlar (8..256, varsayılan: 32)
 ddpi --status             # Çalışan örneğin sağlık ve önbellek metriklerini JSON olarak basar
 ddpi --stop               # Çalışan örneği temiz bir şekilde kapatır
-ddpi --update             # GitHub Releases üzerinden yeni sürümü kontrol edip günceller
+ddpi --restore            # Orijinal Discord settings.json anahtarlarını geri yükler
+ddpi --update             # GitHub Releases'tan indirip SHA-256 doğrular (bütünlük kontrolüdür, kriptografik imza değildir)
 ddpi --install-shortcut   # Masaüstü kısayolunu oluşturur
 ddpi --version            # Sürümü yazdırır
 ```
@@ -69,6 +72,15 @@ cargo build --release
 ```
 
 Derlenen ikili dosya `target/release/ddpi` (Windows'ta `.exe`) konumuna yazılır.
+
+## Test Edilen Ağlar
+
+| Sağlayıcı | Tarih | Sürüm | Engel | Metin | Ses | Kullanılan Mod |
+|---|---|---|---|---|---|---|
+| Vodafone TR | 2026-12-21 | v1.4 | Var | Çalışıyor | Çalışıyor (doğrudan UDP) | `record-32` |
+| Superonline | — | — | — | Test edilmedi | Test edilmedi | — |
+| Türk Telekom | — | — | — | Test edilmedi | Test edilmedi | — |
+| TurkNet | — | — | — | Test edilmedi | Test edilmedi | — |
 
 ## Lisans
 

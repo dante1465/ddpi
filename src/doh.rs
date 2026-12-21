@@ -50,7 +50,11 @@ impl DohResolver {
 
     pub async fn stats(&self) -> (usize, u64, u64) {
         let guard = self.cache.lock().await;
-        (guard.0.len(), self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed))
+        (
+            guard.0.len(),
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
     }
 
     pub async fn cache_set(&self, host: &str, ips: Vec<IpAddr>, ttl_secs: u64) {
@@ -151,11 +155,25 @@ impl DohResolver {
     async fn resolve_uncached(&self, host: &str) -> Result<Vec<IpAddr>, String> {
         let mut backoff_ms = 25u64;
         for attempt in 0..2 {
-            if let Ok((ips, ttl)) = self.query_doh(Ipv4Addr::new(1, 1, 1, 1), "1.1.1.1", &format!("/dns-query?name={host}&type=A")).await {
+            if let Ok((ips, ttl)) = self
+                .query_doh(
+                    Ipv4Addr::new(1, 1, 1, 1),
+                    "1.1.1.1",
+                    &format!("/dns-query?name={host}&type=A"),
+                )
+                .await
+            {
                 self.cache_set(host, ips.clone(), ttl).await;
                 return Ok(ips);
             }
-            if let Ok((ips, ttl)) = self.query_doh(Ipv4Addr::new(8, 8, 8, 8), "8.8.8.8", &format!("/resolve?name={host}&type=A")).await {
+            if let Ok((ips, ttl)) = self
+                .query_doh(
+                    Ipv4Addr::new(8, 8, 8, 8),
+                    "8.8.8.8",
+                    &format!("/resolve?name={host}&type=A"),
+                )
+                .await
+            {
                 self.cache_set(host, ips.clone(), ttl).await;
                 return Ok(ips);
             }
@@ -182,26 +200,45 @@ impl DohResolver {
         }
     }
 
-    async fn query_doh(&self, ip: Ipv4Addr, sni: &'static str, path: &str) -> Result<(Vec<IpAddr>, u64), String> {
+    async fn query_doh(
+        &self,
+        ip: Ipv4Addr,
+        sni: &'static str,
+        path: &str,
+    ) -> Result<(Vec<IpAddr>, u64), String> {
         let fut = async {
-            let tcp = TcpStream::connect((ip, 443)).await.map_err(|e| e.to_string())?;
+            let tcp = TcpStream::connect((ip, 443))
+                .await
+                .map_err(|e| e.to_string())?;
             let _ = tcp.set_nodelay(true);
             let server_name = ServerName::try_from(sni).map_err(|e| e.to_string())?;
-            let mut tls = self.tls_connector.connect(server_name, tcp).await.map_err(|e| e.to_string())?;
+            let mut tls = self
+                .tls_connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| e.to_string())?;
 
             let req = format!(
                 "GET {path} HTTP/1.1\r\nHost: {sni}\r\nAccept: application/dns-json\r\nConnection: close\r\n\r\n"
             );
-            tls.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+            tls.write_all(req.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
 
             let mut buf = BytesMut::with_capacity(2048);
             tls.read_buf(&mut buf).await.map_err(|e| e.to_string())?;
             while tls.read_buf(&mut buf).await.unwrap_or(0) > 0 {}
 
             let text = std::str::from_utf8(&buf).map_err(|e| e.to_string())?;
-            let body = text.split("\r\n\r\n").nth(1).ok_or("Invalid HTTP response")?;
+            let body = text
+                .split("\r\n\r\n")
+                .nth(1)
+                .ok_or("Invalid HTTP response")?;
             let json: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
-            let answers = json.get("Answer").and_then(|v| v.as_array()).ok_or("No Answer")?;
+            let answers = json
+                .get("Answer")
+                .and_then(|v| v.as_array())
+                .ok_or("No Answer")?;
 
             let mut ips = Vec::new();
             let mut min_ttl = 300u64;
@@ -239,9 +276,15 @@ mod tests {
     #[tokio::test]
     async fn lru_eviction_respects_max_entries() {
         let resolver = DohResolver::new(2);
-        resolver.cache_set("a.example", vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))], 60).await;
-        resolver.cache_set("b.example", vec![IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2))], 60).await;
-        resolver.cache_set("c.example", vec![IpAddr::V4(Ipv4Addr::new(3, 3, 3, 3))], 60).await;
+        resolver
+            .cache_set("a.example", vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))], 60)
+            .await;
+        resolver
+            .cache_set("b.example", vec![IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2))], 60)
+            .await;
+        resolver
+            .cache_set("c.example", vec![IpAddr::V4(Ipv4Addr::new(3, 3, 3, 3))], 60)
+            .await;
         let (size, _, _) = resolver.stats().await;
         assert_eq!(size, 2);
     }
