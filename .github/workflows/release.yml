@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - "v*"
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            bin: ddpi.exe
+            asset: ddpi-windows-x64.exe
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            bin: ddpi
+            asset: ddpi-linux-x64
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux tray dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Smoke test binary with tray
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+            xvfb-run -a "$BIN" --no-launch &
+          else
+            "$BIN" --no-launch &
+          fi
+          OK=0
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:8888/__health; then
+              OK=1
+              break
+            fi
+            sleep 1
+          done
+          test "$OK" = "1"
+          "$BIN" --stop
+      - name: Prepare release asset
+        shell: bash
+        run: cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify updater targets and generate checksums
+        working-directory: dist
+        run: |
+          test -f ddpi-windows-x64.exe
+          test -f ddpi-linux-x64
+          sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

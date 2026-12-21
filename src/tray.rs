@@ -1,0 +1,251 @@
+use std::sync::Arc;
+
+use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::{Icon, TrayIconBuilder};
+
+use crate::tls_split::SplitMode;
+use crate::{auto, discord, logger, updater, ProxyState, VERSION};
+
+fn make_tray_icon() -> Option<Icon> {
+    let size = 16u32;
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let edge = (x == 0 || x == size - 1) && (y == 0 || y == size - 1);
+            if edge {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            } else if (4..12).contains(&x) && (4..12).contains(&y) {
+                rgba.extend_from_slice(&[255, 255, 255, 255]);
+            } else {
+                rgba.extend_from_slice(&[88, 101, 242, 255]);
+            }
+        }
+    }
+    Icon::from_rgba(rgba, size, size).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn spawn_tray(state: Arc<ProxyState>, http_port: u16) {
+    std::thread::spawn(move || {
+        run_tray_on_current_thread(state, http_port);
+    });
+}
+
+pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
+    #[cfg(target_os = "linux")]
+    {
+        if gtk::init().is_err() {
+            logger::log_error("tray", "GTK init failed; continuing without tray icon");
+            return;
+        }
+    }
+
+    let menu = Menu::new();
+    let status_item = MenuItem::new(
+        format!("ddpi v{VERSION} — Active (:{http_port})"),
+        false,
+        None,
+    );
+    let sep1 = PredefinedMenuItem::separator();
+    let launch_discord = MenuItem::new("Launch Discord", true, None);
+    let launch_browser = MenuItem::new("Launch Browser", true, None);
+
+    let mode_menu = Submenu::new("Split Mode", true);
+    let m_rec32 = MenuItem::new("record-32 (Default)", true, None);
+    let m_sni = MenuItem::new("sni-split", true, None);
+    let m_sni_small = MenuItem::new("sni-small", true, None);
+    let m_rand = MenuItem::new("random-split", true, None);
+    let m_combo = MenuItem::new("tls-tcp-combo", true, None);
+    let _ = mode_menu.append_items(&[&m_rec32, &m_sni, &m_sni_small, &m_rand, &m_combo]);
+
+    let rescan_item = MenuItem::new("Re-scan Network (--auto)", true, None);
+    let open_log_item = MenuItem::new("Open Log File", true, None);
+    let restore_item = MenuItem::new("Restore Discord Settings", true, None);
+    let update_item = MenuItem::new("Check for Updates", true, None);
+    let sep2 = PredefinedMenuItem::separator();
+    let exit_item = MenuItem::new("Exit", true, None);
+
+    let _ = menu.append_items(&[
+        &status_item,
+        &sep1,
+        &launch_discord,
+        &launch_browser,
+        &mode_menu,
+        &rescan_item,
+        &open_log_item,
+        &restore_item,
+        &update_item,
+        &sep2,
+        &exit_item,
+    ]);
+
+    let Some(icon) = make_tray_icon() else { return };
+    let Ok(_tray) = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip(format!("ddpi v{VERSION}"))
+        .with_icon(icon)
+        .build()
+    else {
+        logger::log_error(
+            "tray",
+            "TrayIconBuilder failed; continuing without tray icon",
+        );
+        return;
+    };
+
+    let id_discord = launch_discord.id().clone();
+    let id_browser = launch_browser.id().clone();
+    let id_rec32 = m_rec32.id().clone();
+    let id_sni = m_sni.id().clone();
+    let id_sni_small = m_sni_small.id().clone();
+    let id_rand = m_rand.id().clone();
+    let id_combo = m_combo.id().clone();
+    let id_rescan = rescan_item.id().clone();
+    let id_log = open_log_item.id().clone();
+    let id_restore = restore_item.id().clone();
+    let id_update = update_item.id().clone();
+    let id_exit = exit_item.id().clone();
+
+    let handle_event = |id: &muda::MenuId| -> bool {
+        if *id == id_discord {
+            discord::launch_discord_clean(false, http_port);
+        } else if *id == id_browser {
+            discord::launch_browser_isolated(http_port);
+        } else if *id == id_rec32 {
+            state.set_mode(SplitMode::RecordSplit(32));
+        } else if *id == id_sni {
+            state.set_mode(SplitMode::SniSplit);
+        } else if *id == id_sni_small {
+            state.set_mode(SplitMode::SniSmallChunks);
+        } else if *id == id_rand {
+            state.set_mode(SplitMode::RandomSplit);
+        } else if *id == id_combo {
+            state.set_mode(SplitMode::TlsAndTcpCombo);
+        } else if *id == id_rescan {
+            let s = state.clone();
+            std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    let best = rt.block_on(auto::discover_best_mode(&s.resolver));
+                    s.set_mode(best);
+                }
+            });
+        } else if *id == id_log {
+            if let Some(p) = logger::log_path() {
+                #[cfg(target_os = "windows")]
+                let _ = crate::process::gui_command("notepad.exe", "open_log")
+                    .arg(p)
+                    .spawn();
+                #[cfg(target_os = "macos")]
+                let _ = crate::process::gui_command("open", "open_log")
+                    .arg(p)
+                    .spawn();
+                #[cfg(target_os = "linux")]
+                let _ = crate::process::gui_command("xdg-open", "open_log")
+                    .arg(p)
+                    .spawn();
+            }
+        } else if *id == id_restore {
+            discord::restore_discord_settings();
+        } else if *id == id_update {
+            std::thread::spawn(|| match updater::run_self_update(VERSION) {
+                Ok(msg) => logger::log_info("updater", &msg),
+                Err(e) => logger::log_error("updater", &format!("update failed: {e}")),
+            });
+        } else if *id == id_exit {
+            state.trigger_shutdown();
+            return true;
+        }
+        false
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct Msg {
+            hwnd: isize,
+            message: u32,
+            wparam: usize,
+            lparam: isize,
+            time: u32,
+            pt_x: i32,
+            pt_y: i32,
+        }
+        extern "system" {
+            fn PeekMessageW(lp_msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
+            fn TranslateMessage(lp_msg: *const Msg) -> i32;
+            fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+        }
+        let mut msg = Msg {
+            hwnd: 0,
+            message: 0,
+            wparam: 0,
+            lparam: 0,
+            time: 0,
+            pt_x: 0,
+            pt_y: 0,
+        };
+        loop {
+            unsafe {
+                while PeekMessageW(&mut msg, 0, 0, 0, 1) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if state.is_shutting_down() {
+                break;
+            }
+            if let Ok(event) = MenuEvent::receiver().try_recv() {
+                if handle_event(&event.id) {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        loop {
+            if state.is_shutting_down() {
+                break;
+            }
+            while gtk::events_pending() {
+                gtk::main_iteration_do(false);
+            }
+            if let Ok(event) = MenuEvent::receiver().try_recv() {
+                if handle_event(&event.id) {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            static kCFRunLoopDefaultMode: *const std::ffi::c_void;
+            fn CFRunLoopRunInMode(
+                mode: *const std::ffi::c_void,
+                seconds: f64,
+                return_after_source_handled: u8,
+            ) -> i32;
+        }
+        loop {
+            if state.is_shutting_down() {
+                break;
+            }
+            unsafe {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, 0);
+            }
+            if let Ok(event) = MenuEvent::receiver().try_recv() {
+                if handle_event(&event.id) {
+                    break;
+                }
+            }
+        }
+    }
+}
