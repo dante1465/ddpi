@@ -185,6 +185,9 @@ pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
                     DispatchMessageW(&msg);
                 }
             }
+            if state.is_shutting_down() {
+                break;
+            }
             if let Ok(event) = MenuEvent::receiver().try_recv() {
                 if handle_event(&event.id) {
                     break;
@@ -197,6 +200,9 @@ pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
     #[cfg(target_os = "linux")]
     {
         loop {
+            if state.is_shutting_down() {
+                break;
+            }
             while gtk::events_pending() {
                 gtk::main_iteration_do(false);
             }
@@ -211,9 +217,25 @@ pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
 
     #[cfg(target_os = "macos")]
     {
-        while let Ok(event) = MenuEvent::receiver().recv() {
-            if handle_event(&event.id) {
+        extern "C" {
+            static kCFRunLoopDefaultMode: *const std::ffi::c_void;
+            fn CFRunLoopRunInMode(
+                mode: *const std::ffi::c_void,
+                seconds: f64,
+                return_after_source_handled: u8,
+            ) -> i32;
+        }
+        loop {
+            if state.is_shutting_down() {
                 break;
+            }
+            unsafe {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, 0);
+            }
+            if let Ok(event) = MenuEvent::receiver().try_recv() {
+                if handle_event(&event.id) {
+                    break;
+                }
             }
         }
     }

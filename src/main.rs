@@ -181,6 +181,10 @@ impl ProxyState {
         }
     }
 
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Relaxed)
+    }
+
     fn trigger_shutdown(&self) {
         if !self.shutting_down.swap(true, Ordering::SeqCst) {
             discord::restore_discord_settings();
@@ -637,7 +641,7 @@ async fn main() {
     }
 
     #[cfg(not(target_os = "macos"))]
-    if !no_tray && !no_launch {
+    if !no_tray {
         tray::spawn_tray(state.clone(), bound_port);
     }
 
@@ -676,9 +680,9 @@ async fn main() {
     });
 
     #[cfg(target_os = "macos")]
-    if !no_tray && !no_launch {
+    if !no_tray {
         let srv_state = state.clone();
-        std::thread::spawn(move || {
+        let srv_handle = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -700,6 +704,7 @@ async fn main() {
             });
         });
         tray::run_tray_on_current_thread(state, bound_port);
+        let _ = srv_handle.join();
         return;
     }
 
@@ -729,34 +734,6 @@ mod tests {
         let state = ProxyState::new(SplitMode::RecordSplit(DEFAULT_TLS_CHUNK_SIZE), None);
         let srv_state = state.clone();
         tokio::spawn(async move {
-            #[cfg(target_os = "macos")]
-            if !no_tray && !no_launch {
-                let srv_state = state.clone();
-                std::thread::spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .expect("tokio rt");
-                    rt.block_on(async move {
-                        loop {
-                            tokio::select! {
-                                _ = srv_state.shutdown_notify.notified() => break,
-                                res = listener.accept() => {
-                                    if let Ok((stream, _)) = res {
-                                        let s = srv_state.clone();
-                                        tokio::spawn(async move {
-                                            handle_client(stream, s).await;
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    });
-                });
-                tray::run_tray_on_current_thread(state, bound_port);
-                return;
-            }
-
             loop {
                 tokio::select! {
                     _ = srv_state.shutdown_notify.notified() => break,
