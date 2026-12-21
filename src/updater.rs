@@ -1,7 +1,7 @@
 use std::fs;
 use std::process::Command;
 
-const REPO_API: &str = "https://api.github.com/repos/dante1465/discord-bypass/releases/latest";
+const REPO_API: &str = "https://api.github.com/repos/dante1465/ddpi/releases/latest";
 
 fn platform_asset_name() -> Option<&'static str> {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]

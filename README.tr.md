@@ -2,7 +2,7 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-[![Release](https://img.shields.io/github/v/release/dante1465/discord-bypass?style=flat-square)](../../releases)
+[![Release](https://img.shields.io/github/v/release/dante1465/ddpi?style=flat-square)](../../releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square)](#kullanım)
 
