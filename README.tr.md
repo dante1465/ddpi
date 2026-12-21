@@ -8,7 +8,7 @@
 
 SNI tabanlı DPI filtrelemesi uygulayan ağlarda masaüstü Discord istemcisinin bağlanmasını sağlayan, Rust ile yazılmış hafif yerel HTTP CONNECT proxy'si.
 
-**Doğrudan İndir (Son Sürüm):** [Windows x64 (.exe)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-windows-x64.exe) | [Linux x64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-linux-x64) | [macOS arm64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-macos-arm64) | [macOS x64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-macos-x64)
+**Doğrudan İndir (Son Sürüm):** [Windows x64 (.exe)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-windows-x64.exe) | [Linux x64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-linux-x64) | [macOS Apple Silicon (arm64)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-macos-arm64)
 
 ## Nedir, ne değildir?
 
@@ -49,7 +49,7 @@ SNI tabanlı DPI filtrelemesi uygulayan ağlarda masaüstü Discord istemcisinin
 ### Sistem Tepsisi (Sağ Tık) Menüsü
 
 Sağ alttaki `ddpi` ikonuna sağ tıkladığınızda şu seçenekler yer alır:
-- **ddpi v1.4.1 — Active (:8888):** Aktif sürümü ve yerel portu gösterir.
+- **ddpi v1.6.0 — Active (:8888):** Aktif sürümü ve yerel portu gösterir.
 - **Launch Discord:** Discord'u `ddpi` üzerinden başlatır.
 - **Launch Browser:** Chrome/Edge/Brave tarayıcısını izole oturumla `ddpi` üzerinden açar.
 - **Split Mode:** Paket bölme stratejisini değiştirir (`record-32`, `sni-split`, `sni-small`, `random-split`, `tls-tcp-combo`).

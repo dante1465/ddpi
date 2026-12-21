@@ -8,7 +8,7 @@
 
 A minimal local HTTP CONNECT proxy written in Rust that lets the desktop Discord client connect on networks with SNI-based DPI filtering.
 
-**Direct Downloads (Latest):** [Windows x64 (.exe)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-windows-x64.exe) | [Linux x64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-linux-x64) | [macOS arm64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-macos-arm64) | [macOS x64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-macos-x64)
+**Direct Downloads (Latest):** [Windows x64 (.exe)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-windows-x64.exe) | [Linux x64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-linux-x64) | [macOS Apple Silicon (arm64)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-macos-arm64)
 
 ## What it is (and is not)
 
@@ -49,7 +49,7 @@ Download the binary for your OS from [Releases](../../releases):
 ### System Tray Menu
 
 Right-click the `ddpi` icon in the system tray to access:
-- **ddpi v1.4.1 — Active (:8888):** Shows the active version and local HTTP port.
+- **ddpi v1.6.0 — Active (:8888):** Shows the active version and local HTTP port.
 - **Launch Discord:** Opens Discord routed through `ddpi`.
 - **Launch Browser:** Opens Chrome/Edge/Brave in an isolated session via `ddpi`.
 - **Split Mode:** Switch TLS/TCP splitting strategy (`record-32`, `sni-split`, `sni-small`, `random-split`, `tls-tcp-combo`).
