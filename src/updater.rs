@@ -8,6 +8,7 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 fn curl_cmd() -> Command {
+    #[allow(unused_mut)]
     let mut cmd = Command::new("curl");
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
