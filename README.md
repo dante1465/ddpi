@@ -8,7 +8,7 @@
 
 A minimal local HTTP CONNECT proxy written in Rust that lets the desktop Discord client connect on networks with SNI-based DPI filtering.
 
-**Direct Downloads (Latest):** [Windows x64 (.exe)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-windows-x64.exe) | [Linux x64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-linux-x64) | [macOS Apple Silicon (arm64)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-macos-arm64.dmg)
+**Direct Downloads (Latest):** [Windows x64 (.exe)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-windows-x64.exe) | [Linux x64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-linux-x64)
 
 ## What it is (and is not)
 
