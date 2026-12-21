@@ -26,7 +26,7 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
             bin: ddpi
-            asset: ddpi-macos-arm64
+            asset: ddpi-macos-arm64.zip
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -62,7 +62,28 @@ jobs:
           "$BIN" --stop
       - name: Prepare release asset
         shell: bash
-        run: cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${{ matrix.asset }}"
+        run: |
+          if [ "${{ matrix.os }}" = "macos-latest" ]; then
+            mkdir -p ddpi.app/Contents/MacOS
+            cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" ddpi.app/Contents/MacOS/ddpi
+            chmod +x ddpi.app/Contents/MacOS/ddpi
+            cat > ddpi.app/Contents/Info.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>ddpi</string>
+            <key>CFBundleIdentifier</key><string>com.dante1465.ddpi</string>
+            <key>CFBundleName</key><string>ddpi</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSUIElement</key><true/>
+          </dict>
+          </plist>
+          EOF
+            zip -r "${{ matrix.asset }}" ddpi.app
+          else
+            cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${{ matrix.asset }}"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}

@@ -8,7 +8,7 @@
 
 SNI tabanlı DPI filtrelemesi uygulayan ağlarda masaüstü Discord istemcisinin bağlanmasını sağlayan, Rust ile yazılmış hafif yerel HTTP CONNECT proxy'si.
 
-**Doğrudan İndir (Son Sürüm):** [Windows x64 (.exe)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-windows-x64.exe) | [Linux x64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-linux-x64) | [macOS Apple Silicon (arm64)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-macos-arm64)
+**Doğrudan İndir (Son Sürüm):** [Windows x64 (.exe)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-windows-x64.exe) | [Linux x64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-linux-x64) | [macOS Apple Silicon (arm64)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-macos-arm64.zip)
 
 ## Nedir, ne değildir?
 
