@@ -136,13 +136,49 @@ pub fn spawn_tray(state: Arc<ProxyState>, http_port: u16) {
 
         #[cfg(target_os = "windows")]
         {
+            #[repr(C)]
+            struct Msg {
+                hwnd: isize,
+                message: u32,
+                wparam: usize,
+                lparam: isize,
+                time: u32,
+                pt_x: i32,
+                pt_y: i32,
+            }
+            extern "system" {
+                fn PeekMessageW(
+                    lp_msg: *mut Msg,
+                    hwnd: isize,
+                    min: u32,
+                    max: u32,
+                    remove: u32,
+                ) -> i32;
+                fn TranslateMessage(lp_msg: *const Msg) -> i32;
+                fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+            }
+            let mut msg = Msg {
+                hwnd: 0,
+                message: 0,
+                wparam: 0,
+                lparam: 0,
+                time: 0,
+                pt_x: 0,
+                pt_y: 0,
+            };
             loop {
+                unsafe {
+                    while PeekMessageW(&mut msg, 0, 0, 0, 1) != 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
                 if let Ok(event) = MenuEvent::receiver().try_recv() {
                     if handle_event(&event.id) {
                         break;
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
 
