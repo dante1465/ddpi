@@ -424,7 +424,12 @@ fn notify_user(title: &str, msg: &str) {
     }
 }
 
+pub fn should_persist_scan_result(started_key: &str, current_key: &str) -> bool {
+    started_key == current_key
+}
+
 pub async fn discover_best_mode(resolver: &DohResolver) -> SplitMode {
+    let scan_net_key = local_network_key();
     let connector = build_tls_connector();
 
     let mut host_ips = Vec::new();
@@ -454,7 +459,9 @@ pub async fn discover_best_mode(resolver: &DohResolver) -> SplitMode {
     }
     if direct_ok == host_ips.len() {
         println!("No DPI block detected on this network (direct TLS succeeded).");
-        save_cached_mode(SplitMode::None);
+        if should_persist_scan_result(&scan_net_key, &local_network_key()) {
+            save_cached_mode(SplitMode::None);
+        }
         return SplitMode::None;
     }
 
@@ -520,7 +527,9 @@ pub async fn discover_best_mode(resolver: &DohResolver) -> SplitMode {
 
     match best {
         Some((chosen, _, _)) => {
-            save_cached_mode(chosen);
+            if should_persist_scan_result(&scan_net_key, &local_network_key()) {
+                save_cached_mode(chosen);
+            }
             println!("Auto-scan selected mode: {}", chosen.as_str());
             chosen
         }
@@ -599,5 +608,39 @@ mod tests {
         assert_eq!(load_cached_mode_for_key(&tmp, "net_aaaa"), None);
         assert!(load_domain_profiles_for_key(&tmp, "net_aaaa").is_empty());
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn auto_scan_joinset_timeout_cancels_pending_probes() {
+        let mut set = JoinSet::new();
+        set.spawn(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            (SplitMode::SniSplit, vec![Duration::from_millis(5)])
+        });
+        set.spawn(async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            (SplitMode::RecordSplit(32), vec![Duration::from_secs(30)])
+        });
+
+        let mut results = Vec::new();
+        let res = tokio::time::timeout(Duration::from_millis(50), async {
+            while let Some(joined) = set.join_next().await {
+                if let Ok(item) = joined {
+                    results.push(item);
+                }
+            }
+        })
+        .await;
+
+        assert!(res.is_err(), "expected timeout while slow probe is pending");
+        set.shutdown().await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, SplitMode::SniSplit);
+    }
+
+    #[test]
+    fn scan_result_not_persisted_when_network_changes_mid_scan() {
+        assert!(should_persist_scan_result("net_aaaa", "net_aaaa"));
+        assert!(!should_persist_scan_result("net_aaaa", "net_bbbb"));
     }
 }

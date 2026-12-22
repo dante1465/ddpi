@@ -107,6 +107,7 @@ pub struct ProxyState {
     pub resolver: DohResolver,
     mode: RwLock<SplitMode>,
     domain_modes: RwLock<HashMap<String, SplitMode>>,
+    network_key: RwLock<String>,
     pub auth: Option<ProxyAuth>,
     active_sockets: AtomicUsize,
     total_connections: AtomicU64,
@@ -124,6 +125,7 @@ impl ProxyState {
             resolver: DohResolver::new(512),
             mode: RwLock::new(mode),
             domain_modes: RwLock::new(HashMap::new()),
+            network_key: RwLock::new(auto::local_network_key()),
             auth,
             active_sockets: AtomicUsize::new(0),
             total_connections: AtomicU64::new(0),
@@ -151,6 +153,41 @@ impl ProxyState {
         }
     }
 
+    pub fn handle_network_change(
+        &self,
+        new_key: &str,
+        profile_path: Option<&std::path::Path>,
+    ) -> bool {
+        let mut k = self.network_key.write().unwrap_or_else(|e| e.into_inner());
+        if *k == new_key {
+            return false;
+        }
+        *k = new_key.to_string();
+        if let Ok(mut g) = self.domain_modes.write() {
+            g.clear();
+            let profiles = match profile_path {
+                Some(p) => auto::load_domain_profiles_for_key(p, new_key),
+                None => auto::load_domain_profiles(),
+            };
+            for (h, m) in profiles {
+                g.insert(h, m);
+            }
+        }
+        let cached = match profile_path {
+            Some(p) => auto::load_cached_mode_for_key(p, new_key),
+            None => auto::load_cached_mode(),
+        };
+        self.set_mode(cached.unwrap_or(SplitMode::RecordSplit(DEFAULT_TLS_CHUNK_SIZE)));
+        true
+    }
+
+    pub fn current_network_key(&self) -> String {
+        self.network_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn current_mode(&self) -> SplitMode {
         *self.mode.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -170,15 +207,18 @@ impl ProxyState {
         let count = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
         if count >= 5 && !self.rescan_in_progress.swap(true, Ordering::SeqCst) {
             let s = self.clone();
+            let scan_key = s.current_network_key();
             tokio::spawn(async move {
+                let _guard = RescanGuard(s.clone());
                 logger::log_error(
                     "auto",
                     "Consecutive failures reached threshold; re-scanning network",
                 );
                 let best = auto::discover_best_mode(&s.resolver).await;
-                s.set_mode(best);
+                if s.current_network_key() == scan_key {
+                    s.set_mode(best);
+                }
                 s.consecutive_failures.store(0, Ordering::Relaxed);
-                s.rescan_in_progress.store(false, Ordering::SeqCst);
             });
         }
     }
@@ -192,6 +232,13 @@ impl ProxyState {
             discord::restore_discord_settings();
             self.shutdown_notify.notify_waiters();
         }
+    }
+}
+
+struct RescanGuard(Arc<ProxyState>);
+impl Drop for RescanGuard {
+    fn drop(&mut self) {
+        self.0.rescan_in_progress.store(false, Ordering::SeqCst);
     }
 }
 
@@ -651,6 +698,8 @@ async fn main() {
         });
     }
 
+    spawn_network_watcher(state.clone(), auto_mode, Duration::from_secs(5), None);
+
     if is_loopback_bind || auth.is_some() {
         if let Ok(socks_listener) = TcpListener::bind(format!("{host}:{socks_port}")).await {
             let s = state.clone();
@@ -745,6 +794,41 @@ async fn main() {
     }
 }
 
+fn spawn_network_watcher(
+    state: Arc<ProxyState>,
+    auto_mode: bool,
+    interval: Duration,
+    key_fn: Option<Box<dyn Fn() -> String + Send + Sync>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if state.is_shutting_down() {
+                break;
+            }
+            tokio::select! {
+                _ = state.shutdown_notify.notified() => break,
+                _ = tokio::time::sleep(interval) => {
+                    let new_key = match &key_fn {
+                        Some(f) => f(),
+                        None => auto::local_network_key(),
+                    };
+                    if state.handle_network_change(&new_key, None) && auto_mode && !state.rescan_in_progress.swap(true, Ordering::SeqCst) {
+                        let s = state.clone();
+                        let scan_key = new_key.clone();
+                        tokio::spawn(async move {
+                            let _guard = RescanGuard(s.clone());
+                            let best = auto::discover_best_mode(&s.resolver).await;
+                            if s.current_network_key() == scan_key {
+                                s.set_mode(best);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,5 +879,317 @@ mod tests {
         assert!(validate_bind_config("127.0.0.1", &None).is_ok());
         let auth = ProxyAuth::parse("u:p");
         assert!(validate_bind_config("0.0.0.0", &auth).is_ok());
+    }
+
+    #[tokio::test]
+    async fn domain_learning_applies_strategy_to_real_connection() {
+        let tmp = std::env::temp_dir().join("ddpi-test-domain-learning-conn.json");
+        let _ = std::fs::remove_file(&tmp);
+        auto::save_profile_to_path(
+            &tmp,
+            "net_test",
+            "127.0.0.1",
+            SplitMode::RecordSplit(32),
+            1.0,
+            25,
+        );
+
+        let state = ProxyState::new(SplitMode::None, None);
+        for (h, m) in auto::load_domain_profiles_for_key(&tmp, "net_test") {
+            state.set_mode_for_host(&h, m);
+        }
+        assert_eq!(state.mode_for_host("127.0.0.1"), SplitMode::RecordSplit(32));
+        assert_eq!(state.mode_for_host("other.example"), SplitMode::None);
+
+        // Mock upstream server that echoes received bytes back
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = upstream.accept().await {
+                let mut buf = [0u8; 512];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    let _ = sock.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let srv_state = state.clone();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = proxy_listener.accept().await {
+                handle_client(stream, srv_state).await;
+            }
+        });
+
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let connect_req = format!(
+            "CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+        );
+        client.write_all(connect_req.as_bytes()).await.unwrap();
+
+        let mut resp_buf = [0u8; 256];
+        let n = client.read(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(resp_str.contains("200 Connection Established"));
+
+        // Minimal TLS ClientHello record (5-byte header + 16-byte payload)
+        let mut client_hello = vec![0x16, 0x03, 0x01, 0x00, 0x10];
+        client_hello.extend_from_slice(&[0x01; 16]);
+        client.write_all(&client_hello).await.unwrap();
+
+        let mut echoed = vec![0u8; client_hello.len()];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, client_hello);
+
+        state.trigger_shutdown();
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn network_change_invalidates_old_profiles_and_loads_new_network() {
+        let tmp = std::env::temp_dir().join("ddpi-test-net-change.json");
+        let _ = std::fs::remove_file(&tmp);
+        auto::save_profile_to_path(&tmp, "net_old", "_default", SplitMode::SniSplit, 1.0, 20);
+        auto::save_profile_to_path(
+            &tmp,
+            "net_old",
+            "discord.com",
+            SplitMode::SniSmallChunks,
+            1.0,
+            25,
+        );
+        auto::save_profile_to_path(
+            &tmp,
+            "net_new",
+            "_default",
+            SplitMode::RecordSplit(16),
+            1.0,
+            30,
+        );
+
+        let state = ProxyState::new(SplitMode::SniSplit, None);
+        assert!(state.handle_network_change("net_old", Some(&tmp)));
+        assert_eq!(
+            state.mode_for_host("discord.com"),
+            SplitMode::SniSmallChunks
+        );
+
+        // Same network key is a no-op
+        assert!(!state.handle_network_change("net_old", Some(&tmp)));
+
+        // Switching to net_new invalidates net_old domain profiles and loads net_new
+        assert!(state.handle_network_change("net_new", Some(&tmp)));
+        assert_eq!(state.current_mode(), SplitMode::RecordSplit(16));
+        assert_eq!(
+            state.mode_for_host("discord.com"),
+            SplitMode::RecordSplit(16)
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn network_watcher_invokes_handle_network_change_on_key_change() {
+        let state = ProxyState::new(SplitMode::SniSplit, None);
+        state.set_mode_for_host("discord.com", SplitMode::SniSmallChunks);
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let c = counter.clone();
+        let handle = spawn_network_watcher(
+            state.clone(),
+            false,
+            Duration::from_millis(10),
+            Some(Box::new(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+                "net_changed_1".to_string()
+            })),
+        );
+
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        state.trigger_shutdown();
+        let _ = handle.await;
+
+        assert!(counter.load(Ordering::SeqCst) >= 1);
+        // Old domain profile from previous network was invalidated on key change
+        assert_eq!(
+            state.mode_for_host("discord.com"),
+            SplitMode::RecordSplit(DEFAULT_TLS_CHUNK_SIZE)
+        );
+    }
+
+    #[test]
+    fn concurrent_network_changes_keep_state_consistent() {
+        let tmp = std::env::temp_dir().join("ddpi-test-net-race.json");
+        let _ = std::fs::remove_file(&tmp);
+        auto::save_profile_to_path(&tmp, "net_1", "discord.com", SplitMode::SniSplit, 1.0, 10);
+        auto::save_profile_to_path(
+            &tmp,
+            "net_2",
+            "discord.com",
+            SplitMode::RecordSplit(16),
+            1.0,
+            10,
+        );
+
+        let state = ProxyState::new(SplitMode::None, None);
+        let s1 = state.clone();
+        let s2 = state.clone();
+        let p1 = tmp.clone();
+        let p2 = tmp.clone();
+
+        let t1 = std::thread::spawn(move || {
+            for _ in 0..20 {
+                s1.handle_network_change("net_1", Some(&p1));
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..20 {
+                s2.handle_network_change("net_2", Some(&p2));
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let final_key = state.current_network_key();
+        let expected = if final_key == "net_1" {
+            SplitMode::SniSplit
+        } else {
+            SplitMode::RecordSplit(16)
+        };
+        assert_eq!(state.mode_for_host("discord.com"), expected);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stress_rescan_guard_resets_on_panic_and_abort() {
+        let state = ProxyState::new(SplitMode::None, None);
+        assert!(!state.rescan_in_progress.swap(true, Ordering::SeqCst));
+        let s = state.clone();
+        let h = tokio::spawn(async move {
+            let _guard = RescanGuard(s);
+            panic!("simulated probe panic");
+        });
+        assert!(h.await.is_err());
+        assert!(!state.rescan_in_progress.load(Ordering::SeqCst));
+
+        assert!(!state.rescan_in_progress.swap(true, Ordering::SeqCst));
+        let s2 = state.clone();
+        let h2 = tokio::spawn(async move {
+            let _guard = RescanGuard(s2);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        tokio::task::yield_now().await;
+        h2.abort();
+        let _ = h2.await;
+        assert!(!state.rescan_in_progress.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn stress_watcher_exits_when_shutdown_triggered_before_poll() {
+        let state = ProxyState::new(SplitMode::None, None);
+        state.trigger_shutdown();
+        let handle = spawn_network_watcher(state, false, Duration::from_secs(60), None);
+        let res = tokio::time::timeout(Duration::from_millis(200), handle).await;
+        assert!(
+            res.is_ok(),
+            "watcher should exit immediately on pre-triggered shutdown"
+        );
+    }
+
+    #[test]
+    fn stress_corrupted_and_missing_profile_file_safe_fallback() {
+        let tmp = std::env::temp_dir().join("ddpi-test-corrupt-stress.json");
+        std::fs::write(&tmp, "{not valid json!!!").unwrap();
+        let state = ProxyState::new(SplitMode::SniSplit, None);
+        state.set_mode_for_host("discord.com", SplitMode::SniSmallChunks);
+
+        assert!(state.handle_network_change("net_corrupt", Some(&tmp)));
+        assert_eq!(
+            state.current_mode(),
+            SplitMode::RecordSplit(DEFAULT_TLS_CHUNK_SIZE)
+        );
+        assert_eq!(
+            state.mode_for_host("discord.com"),
+            SplitMode::RecordSplit(DEFAULT_TLS_CHUNK_SIZE)
+        );
+
+        let missing = std::env::temp_dir().join("ddpi-test-nonexistent-99999.json");
+        let _ = std::fs::remove_file(&missing);
+        assert!(state.handle_network_change("net_missing", Some(&missing)));
+        assert_eq!(
+            state.current_mode(),
+            SplitMode::RecordSplit(DEFAULT_TLS_CHUNK_SIZE)
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stress_concurrent_http_connect_and_abrupt_drops() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let up_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = sock.read(&mut buf).await {
+                        let _ = sock.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let state = ProxyState::new(SplitMode::RecordSplit(32), None);
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let srv_state = state.clone();
+        let srv_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = srv_state.shutdown_notify.notified() => break,
+                    res = proxy.accept() => {
+                        if let Ok((stream, _)) = res {
+                            let s = srv_state.clone();
+                            tokio::spawn(async move { handle_client(stream, s).await; });
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut clients = Vec::new();
+        for i in 0..24usize {
+            clients.push(tokio::spawn(async move {
+                let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+                if i % 4 == 0 {
+                    // Abrupt drop mid-request
+                    let _ = c.write_all(b"CONNECT 127.0.0.1:").await;
+                    drop(c);
+                    return;
+                }
+                let req = format!(
+                    "CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+                );
+                c.write_all(req.as_bytes()).await.unwrap();
+                let mut resp = [0u8; 128];
+                let n = c.read(&mut resp).await.unwrap();
+                assert!(String::from_utf8_lossy(&resp[..n]).contains("200 Connection Established"));
+                let payload = b"\x16\x03\x01\x00\x05hello";
+                c.write_all(payload).await.unwrap();
+                let mut echoed = [0u8; 10];
+                c.read_exact(&mut echoed).await.unwrap();
+                assert_eq!(&echoed, payload);
+            }));
+        }
+
+        for h in clients {
+            h.await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(state.active_sockets.load(Ordering::Relaxed), 0);
+
+        state.trigger_shutdown();
+        let _ = srv_task.await;
+        up_task.abort();
     }
 }
