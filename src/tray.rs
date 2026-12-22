@@ -31,7 +31,6 @@ pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
     let status_item = MenuItem::new(format!("ddpi v{VERSION} (:{http_port})"), false, None);
     let sep1 = PredefinedMenuItem::separator();
     let launch_discord = MenuItem::new("Discord'u Aç", true, None);
-    let launch_browser = MenuItem::new("Tarayıcıyı Aç", true, None);
 
     let mode_menu = Submenu::new("Mod", true);
     let m_rec32 = MenuItem::new("record-32", true, None);
@@ -56,7 +55,6 @@ pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
         &status_item,
         &sep1,
         &launch_discord,
-        &launch_browser,
         &mode_menu,
         &rescan_item,
         &other_menu,
@@ -79,7 +77,6 @@ pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
     };
 
     let id_discord = launch_discord.id().clone();
-    let id_browser = launch_browser.id().clone();
     let id_rec32 = m_rec32.id().clone();
     let id_sni = m_sni.id().clone();
     let id_sni_small = m_sni_small.id().clone();
@@ -99,7 +96,6 @@ pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
             is_tr.store(now_tr, std::sync::atomic::Ordering::Relaxed);
             if now_tr {
                 launch_discord.set_text("Discord'u Aç");
-                launch_browser.set_text("Tarayıcıyı Aç");
                 mode_menu.set_text("Mod");
                 rescan_item.set_text("Yeniden Tara");
                 other_menu.set_text("Ayarlar");
@@ -110,7 +106,6 @@ pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
                 exit_item.set_text("Çıkış");
             } else {
                 launch_discord.set_text("Open Discord");
-                launch_browser.set_text("Open Browser");
                 mode_menu.set_text("Mode");
                 rescan_item.set_text("Re-scan");
                 other_menu.set_text("Settings");
@@ -122,8 +117,6 @@ pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
             }
         } else if *id == id_discord {
             discord::launch_discord_clean(false, http_port);
-        } else if *id == id_browser {
-            discord::launch_browser_isolated(http_port);
         } else if *id == id_rec32 {
             state.set_mode(SplitMode::RecordSplit(32));
         } else if *id == id_sni {
