@@ -28,29 +28,26 @@ pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
     }
 
     let menu = Menu::new();
-    let status_item = MenuItem::new(
-        format!("ddpi v{VERSION} — Aktif (:{http_port})"),
-        false,
-        None,
-    );
+    let status_item = MenuItem::new(format!("ddpi v{VERSION} (:{http_port})"), false, None);
     let sep1 = PredefinedMenuItem::separator();
-    let launch_discord = MenuItem::new("Discord'u Başlat", true, None);
+    let launch_discord = MenuItem::new("Discord'u Aç", true, None);
     let launch_browser = MenuItem::new("Tarayıcıyı Aç", true, None);
 
-    let mode_menu = Submenu::new("Bypass Modu", true);
-    let m_rec32 = MenuItem::new("record-32 (Varsayılan)", true, None);
+    let mode_menu = Submenu::new("Mod", true);
+    let m_rec32 = MenuItem::new("record-32", true, None);
     let m_sni = MenuItem::new("sni-split", true, None);
     let m_sni_small = MenuItem::new("sni-small", true, None);
     let m_rand = MenuItem::new("random-split", true, None);
     let m_combo = MenuItem::new("tls-tcp-combo", true, None);
     let _ = mode_menu.append_items(&[&m_rec32, &m_sni, &m_sni_small, &m_rand, &m_combo]);
 
-    let rescan_item = MenuItem::new("Ağı Yeniden Tara", true, None);
-    let other_menu = Submenu::new("Diğer", true);
-    let open_log_item = MenuItem::new("Günlük Dosyasını Aç", true, None);
-    let restore_item = MenuItem::new("Discord Ayarlarını Geri Yükle", true, None);
-    let update_item = MenuItem::new("Güncellemeleri Kontrol Et", true, None);
-    let _ = other_menu.append_items(&[&open_log_item, &restore_item, &update_item]);
+    let rescan_item = MenuItem::new("Yeniden Tara", true, None);
+    let other_menu = Submenu::new("Ayarlar", true);
+    let open_log_item = MenuItem::new("Kayıtlar", true, None);
+    let restore_item = MenuItem::new("Discord'u Sıfırla", true, None);
+    let update_item = MenuItem::new("Güncelle", true, None);
+    let lang_item = MenuItem::new("Language: English", true, None);
+    let _ = other_menu.append_items(&[&open_log_item, &restore_item, &update_item, &lang_item]);
 
     let sep2 = PredefinedMenuItem::separator();
     let exit_item = MenuItem::new("Çıkış", true, None);
@@ -92,10 +89,38 @@ pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
     let id_log = open_log_item.id().clone();
     let id_restore = restore_item.id().clone();
     let id_update = update_item.id().clone();
+    let id_lang = lang_item.id().clone();
     let id_exit = exit_item.id().clone();
+    let is_tr = std::sync::atomic::AtomicBool::new(true);
 
     let handle_event = |id: &muda::MenuId| -> bool {
-        if *id == id_discord {
+        if *id == id_lang {
+            let now_tr = !is_tr.load(std::sync::atomic::Ordering::Relaxed);
+            is_tr.store(now_tr, std::sync::atomic::Ordering::Relaxed);
+            if now_tr {
+                launch_discord.set_text("Discord'u Aç");
+                launch_browser.set_text("Tarayıcıyı Aç");
+                mode_menu.set_text("Mod");
+                rescan_item.set_text("Yeniden Tara");
+                other_menu.set_text("Ayarlar");
+                open_log_item.set_text("Kayıtlar");
+                restore_item.set_text("Discord'u Sıfırla");
+                update_item.set_text("Güncelle");
+                lang_item.set_text("Language: English");
+                exit_item.set_text("Çıkış");
+            } else {
+                launch_discord.set_text("Open Discord");
+                launch_browser.set_text("Open Browser");
+                mode_menu.set_text("Mode");
+                rescan_item.set_text("Re-scan");
+                other_menu.set_text("Settings");
+                open_log_item.set_text("Logs");
+                restore_item.set_text("Reset Discord");
+                update_item.set_text("Check Updates");
+                lang_item.set_text("Dil: Türkçe");
+                exit_item.set_text("Quit");
+            }
+        } else if *id == id_discord {
             discord::launch_discord_clean(false, http_port);
         } else if *id == id_browser {
             discord::launch_browser_isolated(http_port);
