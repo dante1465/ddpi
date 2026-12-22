@@ -1,6 +1,6 @@
 [package]
 name = "ddpi"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 rust-version = "1.82"
 description = "Lightweight local DoH + TLS record-splitting proxy for Discord on DPI-restricted networks"
