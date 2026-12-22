@@ -5,6 +5,10 @@
 <h1 align="center">ddpi</h1>
 
 <p align="center">
+  <strong>Türkçe</strong> | <a href="README.en.md">English</a>
+</p>
+
+<p align="center">
   DPI kısıtlamalı ağlarda Discord ve web trafiği için hafif, yerel <strong>DoH + TLS Record-Splitting</strong> proxy aracı.
 </p>
 
