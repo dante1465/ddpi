@@ -698,7 +698,7 @@ async fn main() {
         });
     }
 
-    spawn_network_watcher(state.clone(), auto_mode, Duration::from_secs(5), None);
+    spawn_network_watcher(state.clone(), auto_mode, Duration::from_secs(5), None, None);
 
     if is_loopback_bind || auth.is_some() {
         if let Ok(socks_listener) = TcpListener::bind(format!("{host}:{socks_port}")).await {
@@ -799,6 +799,7 @@ fn spawn_network_watcher(
     auto_mode: bool,
     interval: Duration,
     key_fn: Option<Box<dyn Fn() -> String + Send + Sync>>,
+    profile_path: Option<std::path::PathBuf>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -812,7 +813,7 @@ fn spawn_network_watcher(
                         Some(f) => f(),
                         None => auto::local_network_key(),
                     };
-                    if state.handle_network_change(&new_key, None) && auto_mode && !state.rescan_in_progress.swap(true, Ordering::SeqCst) {
+                    if state.handle_network_change(&new_key, profile_path.as_deref()) && auto_mode && !state.rescan_in_progress.swap(true, Ordering::SeqCst) {
                         let s = state.clone();
                         let scan_key = new_key.clone();
                         tokio::spawn(async move {
@@ -991,6 +992,11 @@ mod tests {
 
     #[tokio::test]
     async fn network_watcher_invokes_handle_network_change_on_key_change() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ddpi-test-watcher-isolated-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
         let state = ProxyState::new(SplitMode::SniSplit, None);
         state.set_mode_for_host("discord.com", SplitMode::SniSmallChunks);
 
@@ -1004,9 +1010,13 @@ mod tests {
                 c.fetch_add(1, Ordering::SeqCst);
                 "net_changed_1".to_string()
             })),
+            Some(tmp.clone()),
         );
 
-        tokio::time::sleep(Duration::from_millis(45)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while counter.load(Ordering::SeqCst) < 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         state.trigger_shutdown();
         let _ = handle.await;
 
@@ -1016,6 +1026,7 @@ mod tests {
             state.mode_for_host("discord.com"),
             SplitMode::RecordSplit(DEFAULT_TLS_CHUNK_SIZE)
         );
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
@@ -1089,7 +1100,7 @@ mod tests {
     async fn stress_watcher_exits_when_shutdown_triggered_before_poll() {
         let state = ProxyState::new(SplitMode::None, None);
         state.trigger_shutdown();
-        let handle = spawn_network_watcher(state, false, Duration::from_secs(60), None);
+        let handle = spawn_network_watcher(state, false, Duration::from_secs(60), None, None);
         let res = tokio::time::timeout(Duration::from_millis(200), handle).await;
         assert!(
             res.is_ok(),
@@ -1185,7 +1196,12 @@ mod tests {
         for h in clients {
             h.await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while state.active_sockets.load(Ordering::Relaxed) > 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(state.active_sockets.load(Ordering::Relaxed), 0);
 
         state.trigger_shutdown();
