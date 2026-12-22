@@ -1,105 +1,79 @@
-# ddpi
+<p align="center">
+  <img src="assets/logo.png" alt="ddpi logo" width="128" />
+</p>
 
-[English](README.md) | [Türkçe](README.tr.md)
+<h1 align="center">ddpi</h1>
 
-[![Release](https://img.shields.io/github/v/release/dante1465/ddpi?style=flat-square)](../../releases)
-[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey?style=flat-square)](#usage)
+<p align="center">
+  DPI kısıtlamalı ağlarda Discord ve web trafiği için hafif, yerel <strong>DoH + TLS Record-Splitting</strong> proxy aracı.
+</p>
 
-A minimal local HTTP CONNECT proxy written in Rust that lets the desktop Discord client connect on networks with SNI-based DPI filtering.
+---
 
-**Direct Downloads (Latest):** [Windows x64 (.exe)](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-windows-x64.exe) | [Linux x64](https://github.com/dante1465/ddpi/releases/latest/download/ddpi-linux-x64)
+## Özellikler (v1.7.0)
 
-## What it is (and is not)
+- **DNS-over-HTTPS (DoH)**: DNS zehirlenmesini ve engellemelerini aşmak için şifreli DNS çözümleme (TTL tabanlı LRU önbellek).
+- **TLS Record & SNI Splitting**: `record-32`, `record-16`, `sni-split`, `sni-small`, `random-split`, `tls-tcp-combo` ve `tcp-frag` stratejileri.
+- **Auto Scan (`--auto`)**: Ağdaki en hızlı ve kararlı bypass yöntemini paralel probe'larla otomatik seçer; timeout durumunda askıda kalan görevleri temizce iptal eder.
+- **Domain Learning**: Her domain için en uygun stratejiyi öğrenir, ağ bazlı izole profillerde saklar ve sonraki gerçek bağlantılarda otomatik uygular.
+- **Ağ Değişimi Algılama (Network Change Detection)**: Wi-Fi/Ethernet/VPN geçişlerinde eski ağ profillerini geçersiz kılar, yeni ağın profilini yükler ve gerekirse yeniden tarama başlatır.
+- **HTTP `CONNECT` + SOCKS5 (TCP & UDP ASSOCIATE)**: Varsayılan olarak `127.0.0.1:8888` (HTTP) ve `127.0.0.1:8889` (SOCKS5) üzerinde çalışır.
+- **Türkçe Sistem Tepsisi Menüsü**: Tek tıkla Discord veya izole tarayıcı başlatma, mod seçimi, ağ yeniden tarama, günlük dosyası ve güncelleme kontrolü.
+- **Hızlı Açılış**: Proxy dinleyicisi bloklanmadan anında ayağa kalkar; Discord/tarayıcı başlatma ve DoH ön-ısıtma arka planda paralel yürütülür.
 
-- **Local proxy only:** Does not encrypt traffic, does not hide your IP, and is not a VPN.
-- **No admin/root required:** Runs in user space without kernel drivers or system-wide proxy changes.
-- **Zero impact on other apps:** Only Discord (`Discord`, `DiscordPTB`, or `DiscordCanary`) is launched with `--proxy-server` (TCP/UI/text). Games and browsers use your direct connection. Note: `ddpi` proxies TCP traffic only (no UDP/WebRTC voice relay).
+---
 
-| | ddpi | VPN | Kernel DPI tools |
-|---|---|---|---|
-| Admin / root required | No | Usually | Yes |
-| System-wide routing | No | Yes (unless split) | Yes |
-| Affects game ping | No | Usually | Possible |
-| Cross-platform | Windows, Linux | Yes | Mostly Windows/Linux |
+## Kurulum ve Kullanım
 
-## How it works
+### Hazır İkili (Windows & Linux)
 
-1. Resolves Discord hostnames over HTTPS (Cloudflare `1.1.1.1` DoH, falling back to Google `8.8.8.8` DoH and system DNS) with an in-memory LRU cache and multi-IP failover.
-2. Splits outbound TLS `ClientHello` handshake records into 32-byte TLS records in a single write (configurable via `--chunk-size`).
-3. Launches Discord with `--proxy-server=http://127.0.0.1:8888 --disable-quic` and sets `DESKTOP_TTI_UPDATE_CHECK_DEADLINE_MS: 1` in `settings.json` so the updater does not stall.
-4. Exits automatically after 5 minutes with zero active connections.
+[Releases](https://github.com/dante1465/ddpi/releases) sayfasından işletim sisteminize uygun ikiliyi indirin:
 
-## Usage
+- **Windows (x64)**: `ddpi-windows-x64.exe`
+- **Linux (x64)**: `ddpi-linux-x64`
 
-Download the binary for your OS from [Releases](../../releases):
+Çift tıklayarak veya terminalden çalıştırabilirsiniz:
 
-- **Windows:** Double-click `ddpi-windows-x64.exe` (runs without a console window and creates a `ddpi` desktop shortcut on first run).
-- **Linux:**
-  ```sh
-  chmod +x ddpi-*
-  ./ddpi-*
-  ```
-
-## Tutorial (First-Time Setup)
-
-1. **If Discord is already installed:** Download `ddpi` for your OS and run it. On first launch it scans your network, caches the fastest mode, creates a desktop shortcut, and opens Discord.
-2. **If Discord is not installed yet:** Run `ddpi --browser` to open an isolated browser window, download Discord from `discord.com/download`, install it, and then run `ddpi`.
-
-### System Tray Menu
-
-Right-click the `ddpi` icon in the system tray to access:
-- **ddpi v1.6.0 — Active (:8888):** Shows the active version and local HTTP port.
-- **Launch Discord:** Opens Discord routed through `ddpi`.
-- **Launch Browser:** Opens Chrome/Edge/Brave in an isolated session via `ddpi`.
-- **Split Mode:** Switch TLS/TCP splitting strategy (`record-32`, `sni-split`, `sni-small`, `random-split`, `tls-tcp-combo`).
-- **Re-scan Network (--auto):** Re-tests strategies on your current network.
-- **Open Log File:** Opens `ddpi.log` for troubleshooting.
-- **Restore Discord Settings:** Restores `settings.json` to its original state.
-- **Check for Updates:** Checks GitHub Releases and verifies SHA-256 before updating.
-- **Exit:** Restores settings and stops `ddpi` cleanly.
-
-### CLI flags
-
-```sh
-ddpi --auto               # Probe strategies on discord.com and cache the fastest one
-ddpi --mode sni-split     # Strategy: record-32 | record-16 | sni-split | tcp-frag-2 | combo
-ddpi --browser            # Launch Chrome/Edge/Brave in an isolated session via ddpi
-ddpi --no-launch          # Start HTTP (:8888) + SOCKS5 TCP (:1080) without launching Discord
-ddpi --no-tray            # Disable the system tray icon
-ddpi --host 127.0.0.1     # Bind address (non-loopback requires --proxy-auth or DDPI_PROXY_AUTH)
-ddpi --proxy-auth u:p     # Require Basic/SOCKS5 auth (or set DDPI_PROXY_AUTH=u:p)
-ddpi --port 8888          # Custom HTTP CONNECT port (default: 8888)
-ddpi --socks-port 1080    # Custom SOCKS5 TCP port (default: 1080)
-ddpi --chunk-size 32      # Set TLS record split size in bytes (8..256, default: 32)
-ddpi --status             # Print JSON health/cache metrics from the running instance
-ddpi --stop               # Gracefully stop the running instance
-ddpi --restore            # Restore original Discord settings.json keys
-ddpi --update             # Check GitHub Releases and verify SHA-256 (integrity check, not a cryptographic signature)
-ddpi --install-shortcut   # Create the desktop shortcut/launcher
-ddpi --version            # Print version
+```bash
+ddpi.exe
 ```
 
-## Building from source
+### Komut Satırı Seçenekleri
 
-Requires Rust 1.82+:
+| Seçenek | Açıklama |
+|---|---|
+| `--port <PORT>` | HTTP proxy portu (varsayılan: `8888`) |
+| `--socks-port <PORT>` | SOCKS5 proxy portu (varsayılan: `8889`) |
+| `--host <HOST>` | Dinlenecek adres (varsayılan: `127.0.0.1`) |
+| `--mode <MOD>` | Bypass modu (`record-32`, `sni-split`, `sni-small`, `random-split`, `tls-tcp-combo`, `none`) |
+| `--auto` | Başlangıçta otomatik ağ taraması çalıştırır |
+| `--no-launch` | Discord'u otomatik başlatmaz |
+| `--browser` | Discord yerine izole tarayıcı oturumu açar |
+| `--no-tray` | Sistem tepsisi ikonunu devre dışı bırakır |
+| `--report` | `ddpi-report.txt` tanılama raporu üretir |
+| `--version` | Sürüm bilgisini gösterir |
 
-```sh
-cargo test
-cargo build --release
+---
+
+## Kaynak Koddan Derleme ve Test
+
+Gereksinim: **Rust 1.82+** (MSRV `1.82`).
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
 ```
 
-The compiled binary is written to `target/release/ddpi` (`.exe` on Windows).
+Linux üzerinde sistem tepsisi derlemesi için:
 
-## Tested Networks
+```bash
+sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+```
 
-| Provider | Date | Version | DPI Block | Text | Voice | Mode |
-|---|---|---|---|---|---|---|
-| Vodafone TR | 2026-12-21 | v1.4 | Yes | Pass | Pass (direct UDP) | `record-32` |
-| Superonline | — | — | — | Not tested | Not tested | — |
-| Turk Telekom | — | — | — | Not tested | Not tested | — |
-| TurkNet | — | — | — | Not tested | Not tested | — |
+---
 
-## License
+## Lisans
 
-[GPL-3.0](LICENSE)
+[GPL-3.0-only](LICENSE)

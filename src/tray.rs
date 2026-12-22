@@ -7,21 +7,8 @@ use crate::tls_split::SplitMode;
 use crate::{auto, discord, logger, updater, ProxyState, VERSION};
 
 fn make_tray_icon() -> Option<Icon> {
-    let size = 16u32;
-    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let edge = (x == 0 || x == size - 1) && (y == 0 || y == size - 1);
-            if edge {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            } else if (4..12).contains(&x) && (4..12).contains(&y) {
-                rgba.extend_from_slice(&[255, 255, 255, 255]);
-            } else {
-                rgba.extend_from_slice(&[88, 101, 242, 255]);
-            }
-        }
-    }
-    Icon::from_rgba(rgba, size, size).ok()
+    let rgba = include_bytes!("../assets/tray-icon.rgba").to_vec();
+    Icon::from_rgba(rgba, 32, 32).ok()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -42,28 +29,31 @@ pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
 
     let menu = Menu::new();
     let status_item = MenuItem::new(
-        format!("ddpi v{VERSION} — Active (:{http_port})"),
+        format!("ddpi v{VERSION} — Aktif (:{http_port})"),
         false,
         None,
     );
     let sep1 = PredefinedMenuItem::separator();
-    let launch_discord = MenuItem::new("Launch Discord", true, None);
-    let launch_browser = MenuItem::new("Launch Browser", true, None);
+    let launch_discord = MenuItem::new("Discord'u Başlat", true, None);
+    let launch_browser = MenuItem::new("Tarayıcıyı Aç", true, None);
 
-    let mode_menu = Submenu::new("Split Mode", true);
-    let m_rec32 = MenuItem::new("record-32 (Default)", true, None);
+    let mode_menu = Submenu::new("Bypass Modu", true);
+    let m_rec32 = MenuItem::new("record-32 (Varsayılan)", true, None);
     let m_sni = MenuItem::new("sni-split", true, None);
     let m_sni_small = MenuItem::new("sni-small", true, None);
     let m_rand = MenuItem::new("random-split", true, None);
     let m_combo = MenuItem::new("tls-tcp-combo", true, None);
     let _ = mode_menu.append_items(&[&m_rec32, &m_sni, &m_sni_small, &m_rand, &m_combo]);
 
-    let rescan_item = MenuItem::new("Re-scan Network (--auto)", true, None);
-    let open_log_item = MenuItem::new("Open Log File", true, None);
-    let restore_item = MenuItem::new("Restore Discord Settings", true, None);
-    let update_item = MenuItem::new("Check for Updates", true, None);
+    let rescan_item = MenuItem::new("Ağı Yeniden Tara", true, None);
+    let other_menu = Submenu::new("Diğer", true);
+    let open_log_item = MenuItem::new("Günlük Dosyasını Aç", true, None);
+    let restore_item = MenuItem::new("Discord Ayarlarını Geri Yükle", true, None);
+    let update_item = MenuItem::new("Güncellemeleri Kontrol Et", true, None);
+    let _ = other_menu.append_items(&[&open_log_item, &restore_item, &update_item]);
+
     let sep2 = PredefinedMenuItem::separator();
-    let exit_item = MenuItem::new("Exit", true, None);
+    let exit_item = MenuItem::new("Çıkış", true, None);
 
     let _ = menu.append_items(&[
         &status_item,
@@ -72,9 +62,7 @@ pub fn run_tray_on_current_thread(state: Arc<ProxyState>, http_port: u16) {
         &launch_browser,
         &mode_menu,
         &rescan_item,
-        &open_log_item,
-        &restore_item,
-        &update_item,
+        &other_menu,
         &sep2,
         &exit_item,
     ]);

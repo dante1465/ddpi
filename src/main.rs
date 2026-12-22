@@ -203,11 +203,12 @@ impl ProxyState {
         self.consecutive_failures.store(0, Ordering::Relaxed);
     }
 
-    pub fn record_failure(self: &Arc<Self>) {
+    pub fn record_failure(self: &Arc<Self>, host: &str) {
         let count = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
         if count >= 5 && !self.rescan_in_progress.swap(true, Ordering::SeqCst) {
             let s = self.clone();
             let scan_key = s.current_network_key();
+            let failed_host = host.to_string();
             tokio::spawn(async move {
                 let _guard = RescanGuard(s.clone());
                 logger::log_error(
@@ -217,6 +218,7 @@ impl ProxyState {
                 let best = auto::discover_best_mode(&s.resolver).await;
                 if s.current_network_key() == scan_key {
                     s.set_mode(best);
+                    s.set_mode_for_host(&failed_host, best);
                 }
                 s.consecutive_failures.store(0, Ordering::Relaxed);
             });
@@ -435,17 +437,16 @@ async fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
     };
 
     let Ok(ips) = state.resolver.resolve(&host).await else {
-        state.record_failure();
+        state.record_failure(&host);
         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
         return;
     };
 
     let Some((mut remote, good_ip)) = connect_with_failover(&ips, port).await else {
-        state.record_failure();
+        state.record_failure(&host);
         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
         return;
     };
-    state.record_success();
     state.resolver.promote_ip(&host, good_ip).await;
 
     if client
@@ -458,7 +459,25 @@ async fn handle_client(mut client: TcpStream, state: Arc<ProxyState>) {
 
     let host_mode = state.mode_for_host(&host);
     if !read_and_forward_hello(&mut client, &mut remote, req_buf, host_mode).await {
+        state.record_failure(&host);
         return;
+    }
+
+    let mut first_resp = [0u8; 4096];
+    match tokio::time::timeout(HELLO_TIMEOUT, remote.read(&mut first_resp)).await {
+        Ok(Ok(n)) if n > 0 => {
+            // TLS Alert (0x15) is neither a DPI drop/RST nor a successful handshake
+            if first_resp[0] != 0x15 {
+                state.record_success();
+            }
+            if client.write_all(&first_resp[..n]).await.is_err() {
+                return;
+            }
+        }
+        _ => {
+            state.record_failure(&host);
+            return;
+        }
     }
 
     let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
@@ -722,9 +741,13 @@ async fn main() {
     }
 
     if browser_mode {
-        discord::launch_browser_isolated(bound_port);
+        tokio::task::spawn_blocking(move || {
+            discord::launch_browser_isolated(bound_port);
+        });
     } else if !no_launch {
-        discord::launch_discord_clean(true, bound_port);
+        tokio::task::spawn_blocking(move || {
+            discord::launch_discord_clean(true, bound_port);
+        });
         let s = state.clone();
         tokio::spawn(async move {
             loop {
@@ -1207,5 +1230,162 @@ mod tests {
         state.trigger_shutdown();
         let _ = srv_task.await;
         up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn p0_tcp_ok_but_eof_after_client_hello_records_failure() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let up_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    let _ = sock.read(&mut buf).await;
+                    // Simulate DPI closing/resetting immediately after ClientHello
+                    drop(sock);
+                });
+            }
+        });
+
+        let state = ProxyState::new(SplitMode::None, None);
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let srv_state = state.clone();
+        let srv_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = proxy.accept().await {
+                handle_client(stream, srv_state).await;
+            }
+        });
+
+        let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let req = format!(
+            "CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 128];
+        let n = c.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("200 Connection Established"));
+
+        let hello = [0x16, 0x03, 0x01, 0x00, 0x05, 1, 2, 3, 4, 5];
+        c.write_all(&hello).await.unwrap();
+        let _ = srv_task.await;
+
+        assert_eq!(state.consecutive_failures.load(Ordering::Relaxed), 1);
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn p0_real_tls_and_alert_responses_record_success_not_dpi_failure() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let up_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    if sock.read(&mut buf).await.is_ok() {
+                        // TLS Alert record (0x15): server responded with TLS, not DPI drop
+                        let _ = sock
+                            .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28])
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let state = ProxyState::new(SplitMode::None, None);
+        state.consecutive_failures.store(3, Ordering::Relaxed);
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let srv_state = state.clone();
+        let srv_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = proxy.accept().await {
+                handle_client(stream, srv_state).await;
+            }
+        });
+
+        let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let req = format!(
+            "CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 128];
+        let _ = c.read(&mut resp).await.unwrap();
+        let hello = [0x16, 0x03, 0x01, 0x00, 0x05, 1, 2, 3, 4, 5];
+        c.write_all(&hello).await.unwrap();
+
+        let mut alert = [0u8; 7];
+        c.read_exact(&mut alert).await.unwrap();
+        assert_eq!(alert[0], 0x15);
+        drop(c);
+        let _ = srv_task.await;
+
+        // TLS Alert is neither DPI failure (3 -> 4) nor handshake success (3 -> 0)
+        assert_eq!(state.consecutive_failures.load(Ordering::Relaxed), 3);
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn p0_server_hello_records_success_and_preserves_first_bytes() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let server_hello = [0x16u8, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00];
+        let up_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    if sock.read(&mut buf).await.is_ok() {
+                        let _ = sock.write_all(&server_hello).await;
+                    }
+                });
+            }
+        });
+
+        let state = ProxyState::new(SplitMode::None, None);
+        state.consecutive_failures.store(3, Ordering::Relaxed);
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let srv_state = state.clone();
+        let srv_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = proxy.accept().await {
+                handle_client(stream, srv_state).await;
+            }
+        });
+
+        let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let req = format!(
+            "CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 128];
+        let _ = c.read(&mut resp).await.unwrap();
+        let hello = [0x16, 0x03, 0x01, 0x00, 0x05, 1, 2, 3, 4, 5];
+        c.write_all(&hello).await.unwrap();
+
+        let mut got = [0u8; 9];
+        c.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, server_hello);
+        drop(c);
+        let _ = srv_task.await;
+
+        assert_eq!(state.consecutive_failures.load(Ordering::Relaxed), 0);
+        up_task.abort();
+    }
+
+    #[test]
+    fn p1_domain_profile_update_does_not_affect_other_domains() {
+        let state = ProxyState::new(SplitMode::RecordSplit(32), None);
+        state.set_mode_for_host("discord.com", SplitMode::SniSplit);
+        state.set_mode_for_host("gateway.discord.gg", SplitMode::RecordSplit(16));
+
+        // Updating failed domain profile leaves other domains intact
+        state.set_mode_for_host("discord.com", SplitMode::SniSmallChunks);
+        assert_eq!(
+            state.mode_for_host("discord.com"),
+            SplitMode::SniSmallChunks
+        );
+        assert_eq!(
+            state.mode_for_host("gateway.discord.gg"),
+            SplitMode::RecordSplit(16)
+        );
     }
 }
